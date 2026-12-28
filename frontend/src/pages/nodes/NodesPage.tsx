@@ -4,58 +4,70 @@ import { useQuery } from '@tanstack/react-query';
 import {
   Alert,
   Button,
-  Card,
-  Checkbox,
   Col,
   ConfigProvider,
   Input,
   Layout,
   Modal,
+  Radio,
   Result,
   Row,
+  Space,
   Spin,
-  Statistic,
   Typography,
   message,
 } from 'antd';
-import {
-  CheckCircleOutlined,
-  CloseCircleOutlined,
-  CloudServerOutlined,
-  ThunderboltOutlined,
-} from '@ant-design/icons';
-
 import { useTheme } from '@/hooks/useTheme';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
-import { useNodesQuery } from '@/api/queries/useNodesQuery';
+import { useNodeOverviewQuery } from '@/api/queries/useNodesQuery';
 import type { NodeRecord } from '@/api/queries/useNodesQuery';
 import { useNodeMutations } from '@/api/queries/useNodeMutations';
+import type { NodeUpdateChannelChoice } from '@/api/queries/useNodeMutations';
 import AppSidebar from '@/layouts/AppSidebar';
 import NodeList from './NodeList';
+import NodeSummary from './NodeSummary';
 import NodeFormModal from './NodeFormModal';
+import SharedRoutingModal from './SharedRoutingModal';
 import { setMessageInstance } from '@/utils/messageBus';
 import { HttpUtil } from '@/utils';
+import { detectPanelChannel, supportsExplicitUpdateChannel } from '@/lib/panel-version';
 import type { PanelUpdateInfo } from '../index/PanelUpdateModal';
 
-// Confirm-dialog body that lets the operator pick the stable or dev channel for
-// a node panel update. Reports changes via onChange so the imperative
-// modal.confirm onOk can read the latest choice through a ref.
-function UpdateChannelChoice({ onChange }: { onChange: (dev: boolean) => void }) {
+// Confirm-dialog body that preserves each node's installed channel by default
+// while keeping explicit channel switching as a separate operator choice.
+function UpdateChannelChoice({
+  onChange,
+}: {
+  onChange: (choice: NodeUpdateChannelChoice) => void;
+}) {
   const { t } = useTranslation();
-  const [dev, setDev] = useState(false);
+  const [choice, setChoice] = useState<NodeUpdateChannelChoice>('preserve');
   return (
     <div>
       <p>{t('pages.nodes.updateConfirmContent')}</p>
-      <Checkbox
-        checked={dev}
+      <Radio.Group
+        value={choice}
         onChange={(e) => {
-          setDev(e.target.checked);
-          onChange(e.target.checked);
+          const next = e.target.value as NodeUpdateChannelChoice;
+          setChoice(next);
+          onChange(next);
         }}
       >
-        {t('pages.nodes.updateDevChannel')}
-      </Checkbox>
-      {dev && (
+        <Space orientation="vertical">
+          <Radio value="preserve">{t('pages.nodes.updateChannelKeep')}</Radio>
+          <Radio value="stable">{t('pages.nodes.updateChannelStable')}</Radio>
+          <Radio value="dev">{t('pages.nodes.updateDevChannel')}</Radio>
+        </Space>
+      </Radio.Group>
+      {choice === 'stable' && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginTop: 8 }}
+          title={t('pages.nodes.updateStableChannelWarning')}
+        />
+      )}
+      {choice === 'dev' && (
         <Alert
           type="info"
           showIcon
@@ -77,7 +89,8 @@ export default function NodesPage() {
     setMessageInstance(messageApi);
   }, [messageApi]);
 
-  const { nodes, loading, fetched, fetchError, refetch, totals } = useNodesQuery();
+  const { nodes, fleet, nodesUpdatedAt, loading, fetched, fetchError, refreshError, refetch } =
+    useNodeOverviewQuery();
   const {
     create,
     update,
@@ -88,22 +101,68 @@ export default function NodesPage() {
     fetchInbounds,
     probe,
     updatePanels,
+    restart,
   } = useNodeMutations();
 
-  const { data: latestVersion = '' } = useQuery({
-    queryKey: ['server', 'panelUpdateInfo'],
+  const { needStable, needDev } = useMemo(() => {
+    let stable = false;
+    let dev = false;
+    for (const n of nodes) {
+      if (
+        n.transitive ||
+        n.id <= 0 ||
+        !n.enable ||
+        n.status !== 'online' ||
+        !supportsExplicitUpdateChannel(n.panelVersion)
+      ) {
+        continue;
+      }
+      const ch = detectPanelChannel(n.panelVersion);
+      if (ch === 'stable') stable = true;
+      else if (ch === 'dev') dev = true;
+    }
+    return { needStable: stable, needDev: dev };
+  }, [nodes]);
+
+  const { data: latestStableVersion = '' } = useQuery({
+    queryKey: ['nodes', 'panelUpdateInfo', 'stable'],
+    enabled: needStable,
     queryFn: async () => {
-      const msg = await HttpUtil.get<PanelUpdateInfo>('/panel/api/server/getPanelUpdateInfo');
-      return msg?.obj?.latestVersion || '';
+      const msg = await HttpUtil.get<PanelUpdateInfo>(
+        '/panel/api/server/getPanelUpdateInfo?channel=stable',
+      );
+      if (!msg?.success || msg.obj?.channel !== 'stable') return '';
+      return msg.obj.latestVersion || '';
     },
     staleTime: 5 * 60 * 1000,
   });
+
+  const { data: latestDevVersion = '' } = useQuery({
+    queryKey: ['nodes', 'panelUpdateInfo', 'dev'],
+    enabled: needDev,
+    queryFn: async () => {
+      const msg = await HttpUtil.get<PanelUpdateInfo>(
+        '/panel/api/server/getPanelUpdateInfo?channel=dev',
+      );
+      if (!msg?.success || msg.obj?.channel !== 'dev') return '';
+      return msg.obj.latestVersion || '';
+    },
+    staleTime: 5 * 60 * 1000,
+  });
+
+  const latestVersions = useMemo(
+    () => ({ stable: latestStableVersion, dev: latestDevVersion }),
+    [latestStableVersion, latestDevVersion],
+  );
 
   const [formOpen, setFormOpen] = useState(false);
   const [formMode, setFormMode] = useState<'add' | 'edit'>('add');
   const [formNode, setFormNode] = useState<NodeRecord | null>(null);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [restartingIds, setRestartingIds] = useState<ReadonlySet<number>>(new Set());
+  const restartLocks = useRef(new Set<number>());
   const [mtlsOpen, setMtlsOpen] = useState(false);
+  const [routingOpen, setRoutingOpen] = useState(false);
   const [trustCa, setTrustCa] = useState('');
   const [copyingCa, setCopyingCa] = useState(false);
   const [savingTrustCa, setSavingTrustCa] = useState(false);
@@ -199,6 +258,52 @@ export default function NodesPage() {
     [probe, t, messageApi, refetch],
   );
 
+  const onRestart = useCallback(
+    (node: NodeRecord, target: 'xray' | 'panel') => {
+      if (!node.enable || node.transitive || node.id <= 0 || restartLocks.current.has(node.id))
+        return;
+      restartLocks.current.add(node.id);
+      const action = target === 'xray' ? 'restartXray' : 'restartPanel';
+      let started = false;
+      modal.confirm({
+        title: t('pages.nodes.restartConfirmTitle', { name: node.name || String(node.id) }),
+        content: t(`pages.nodes.${action}Content`),
+        okText: t(`pages.nodes.${action}`),
+        cancelText: t('cancel'),
+        onCancel: () => {
+          restartLocks.current.delete(node.id);
+        },
+        onOk: async () => {
+          if (started) return;
+          started = true;
+          setRestartingIds((ids) => new Set(ids).add(node.id));
+          try {
+            const msg = await restart(node.id, target);
+            if (msg?.success) {
+              messageApi.success(
+                t(
+                  `pages.nodes.toasts.${target === 'xray' ? 'xrayRestarted' : 'panelRestartAccepted'}`,
+                ),
+              );
+            } else {
+              messageApi.error(msg?.msg || t('somethingWentWrong'));
+            }
+          } catch (error) {
+            messageApi.error(error instanceof Error ? error.message : t('somethingWentWrong'));
+          } finally {
+            restartLocks.current.delete(node.id);
+            setRestartingIds((ids) => {
+              const next = new Set(ids);
+              next.delete(node.id);
+              return next;
+            });
+          }
+        },
+      });
+    },
+    [modal, t, restart, messageApi],
+  );
+
   const onToggleEnable = useCallback(
     async (node: NodeRecord, next: boolean) => {
       await setEnable(node.id, next);
@@ -206,11 +311,11 @@ export default function NodesPage() {
     [setEnable],
   );
 
-  const devRef = useRef(false);
+  const channelChoiceRef = useRef<NodeUpdateChannelChoice>('preserve');
 
   const runUpdate = useCallback(
-    async (ids: number[], dev: boolean) => {
-      const msg = await updatePanels(ids, dev);
+    async (ids: number[], channel: NodeUpdateChannelChoice) => {
+      const msg = await updatePanels(ids, channel);
       if (!msg?.success) {
         messageApi.error(msg?.msg || t('somethingWentWrong'));
         return;
@@ -232,19 +337,19 @@ export default function NodesPage() {
 
   const onUpdateNode = useCallback(
     (node: NodeRecord) => {
-      devRef.current = false;
+      channelChoiceRef.current = 'preserve';
       modal.confirm({
         title: t('pages.nodes.updateConfirmTitle', { count: 1 }),
         content: (
           <UpdateChannelChoice
             onChange={(v) => {
-              devRef.current = v;
+              channelChoiceRef.current = v;
             }}
           />
         ),
         okText: t('update'),
         cancelText: t('cancel'),
-        onOk: () => runUpdate([node.id], devRef.current),
+        onOk: () => runUpdate([node.id], channelChoiceRef.current),
       });
     },
     [modal, t, runUpdate],
@@ -252,25 +357,33 @@ export default function NodesPage() {
 
   const onUpdateSelected = useCallback(() => {
     const eligible = nodes
-      .filter((n) => selectedIds.includes(n.id) && n.enable && n.status === 'online')
+      .filter(
+        (n) =>
+          selectedIds.includes(n.id) &&
+          !n.transitive &&
+          n.id > 0 &&
+          n.enable &&
+          n.status === 'online' &&
+          supportsExplicitUpdateChannel(n.panelVersion),
+      )
       .map((n) => n.id);
     if (eligible.length === 0) {
       messageApi.warning(t('pages.nodes.toasts.updateNoneEligible'));
       return;
     }
-    devRef.current = false;
+    channelChoiceRef.current = 'preserve';
     modal.confirm({
       title: t('pages.nodes.updateConfirmTitle', { count: eligible.length }),
       content: (
         <UpdateChannelChoice
           onChange={(v) => {
-            devRef.current = v;
+            channelChoiceRef.current = v;
           }}
         />
       ),
       okText: t('update'),
       cancelText: t('cancel'),
-      onOk: () => runUpdate(eligible, devRef.current),
+      onOk: () => runUpdate(eligible, channelChoiceRef.current),
     });
   }, [modal, t, nodes, selectedIds, runUpdate, messageApi]);
 
@@ -290,7 +403,13 @@ export default function NodesPage() {
 
         <Layout className="content-shell">
           <Layout.Content id="content-layout" className="content-area">
-            <Spin spinning={!fetched} delay={200} description={t('loading')} size="large">
+            <Spin
+              aria-live="off"
+              spinning={!fetched}
+              delay={200}
+              description={t('loading')}
+              size="large"
+            >
               {!fetched ? (
                 <div className="loading-spacer" />
               ) : fetchError ? (
@@ -305,69 +424,41 @@ export default function NodesPage() {
                   }
                 />
               ) : (
-                <Row gutter={[isMobile ? 8 : 16, isMobile ? 8 : 12]}>
-                  <Col span={24}>
-                    <Card size="small" hoverable className="summary-card">
-                      <Row gutter={[16, isMobile ? 16 : 12]}>
-                        <Col xs={12} sm={12} md={6}>
-                          <Statistic
-                            title={t('pages.nodes.totalNodes')}
-                            value={String(totals.total)}
-                            prefix={<CloudServerOutlined />}
-                          />
-                        </Col>
-                        <Col xs={12} sm={12} md={6}>
-                          <Statistic
-                            title={t('pages.nodes.onlineNodes')}
-                            value={String(totals.online)}
-                            prefix={
-                              <CheckCircleOutlined style={{ color: 'var(--ant-color-success)' }} />
-                            }
-                          />
-                        </Col>
-                        <Col xs={12} sm={12} md={6}>
-                          <Statistic
-                            title={t('pages.nodes.offlineNodes')}
-                            value={String(totals.offline)}
-                            prefix={
-                              <CloseCircleOutlined style={{ color: 'var(--ant-color-error)' }} />
-                            }
-                          />
-                        </Col>
-                        <Col xs={12} sm={12} md={6}>
-                          <Statistic
-                            title={t('pages.nodes.avgLatency')}
-                            value={totals.avgLatency > 0 ? `${totals.avgLatency} ms` : '-'}
-                            prefix={<ThunderboltOutlined />}
-                          />
-                        </Col>
-                      </Row>
-                    </Card>
-                  </Col>
-
-                  <Col span={24}>
-                    <NodeList
-                      nodes={nodes}
-                      loading={loading}
-                      isMobile={isMobile}
-                      latestVersion={latestVersion}
-                      selectedIds={selectedIds}
-                      onSelectionChange={setSelectedIds}
-                      onAdd={onAdd}
-                      onMtls={() => setMtlsOpen(true)}
-                      onEdit={onEdit}
-                      onDelete={onDelete}
-                      onProbe={onProbe}
-                      onToggleEnable={onToggleEnable}
-                      onUpdateNode={onUpdateNode}
-                      onUpdateSelected={onUpdateSelected}
-                    />
-                  </Col>
-                </Row>
+                <>
+                  {refreshError && <Alert type="warning" showIcon title={refreshError} />}
+                  <Row gutter={[isMobile ? 8 : 16, isMobile ? 8 : 12]}>
+                    <Col span={24}>
+                      <NodeSummary nodes={nodes} fleet={fleet} nodesUpdatedAt={nodesUpdatedAt} />
+                    </Col>
+                    <Col span={24}>
+                      <NodeList
+                        nodes={nodes}
+                        nodesUpdatedAt={nodesUpdatedAt}
+                        loading={loading}
+                        latestVersions={latestVersions}
+                        selectedIds={selectedIds}
+                        onSelectionChange={setSelectedIds}
+                        onAdd={onAdd}
+                        onMtls={() => setMtlsOpen(true)}
+                        onRouting={() => setRoutingOpen(true)}
+                        onEdit={onEdit}
+                        onDelete={onDelete}
+                        onProbe={onProbe}
+                        onToggleEnable={onToggleEnable}
+                        onUpdateNode={onUpdateNode}
+                        onUpdateSelected={onUpdateSelected}
+                        onRestart={onRestart}
+                        restartingIds={restartingIds}
+                      />
+                    </Col>
+                  </Row>
+                </>
               )}
             </Spin>
           </Layout.Content>
         </Layout>
+
+        {routingOpen && <SharedRoutingModal nodes={nodes} onClose={() => setRoutingOpen(false)} />}
 
         <NodeFormModal
           open={formOpen}
@@ -398,6 +489,7 @@ export default function NodesPage() {
           </Typography.Paragraph>
           <Typography.Text strong>{t('pages.nodes.mtls.trustLabel')}</Typography.Text>
           <Input.TextArea
+            aria-label={t('pages.nodes.mtls.trustLabel')}
             rows={5}
             value={trustCa}
             onChange={(e) => setTrustCa(e.target.value)}

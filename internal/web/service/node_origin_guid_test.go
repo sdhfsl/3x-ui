@@ -2,10 +2,12 @@ package service
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
+	"github.com/mhsanaei/3x-ui/v3/internal/testpg"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/runtime"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 )
@@ -145,6 +147,11 @@ func TestSetRemoteTraffic_RemapsClonedNodeOwnGuidOrigin(t *testing.T) {
 }
 
 func TestSetRemoteTraffic_RemapsActiveInboundTreeAndCentralTags(t *testing.T) {
+	cleanup, err := testpg.IsolatePackage("online_remap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
 	setupConflictDB(t)
 	db := database.GetDB()
 
@@ -177,6 +184,12 @@ func TestSetRemoteTraffic_RemapsActiveInboundTreeAndCentralTags(t *testing.T) {
 		}
 	}
 
+	reporter := xray.NewTestProcess(nil, "")
+	reporter.RefreshLocalOnline([]string{"online@example.test"}, []string{"shared-tag"}, 1_000, 20_000)
+	_, tags := reporter.LocalOnlineSnapshot(1_000, 20_000)
+	// Older relays discard empty active tags when normalizing and forwarding a subtree.
+	tags = slices.DeleteFunc(tags, func(tag string) bool { return tag == "" })
+
 	snap := &runtime.TrafficSnapshot{
 		Inbounds: []*model.Inbound{{
 			Tag:      "shared-tag",
@@ -186,7 +199,7 @@ func TestSetRemoteTraffic_RemapsActiveInboundTreeAndCentralTags(t *testing.T) {
 			Settings: `{"clients":[]}`,
 		}},
 		ActiveInboundTree: map[string][]string{
-			"dup": {"shared-tag"},
+			"dup": tags,
 		},
 	}
 
@@ -196,7 +209,7 @@ func TestSetRemoteTraffic_RemapsActiveInboundTreeAndCentralTags(t *testing.T) {
 	}
 
 	merged := process.GetMergedActiveInboundTrees()
-	assertStringSet(t, "active node:1", merged["node:1"], []string{"n1-shared-tag"})
+	assertStringSet(t, "active node:1", merged["node:1"], []string{"n1-shared-tag", xray.PartialInboundActivityTag})
 	if _, ok := merged["dup"]; ok {
 		t.Fatalf("cloned active-inbound subtree must not stay under shared GUID: %v", merged)
 	}
@@ -446,5 +459,26 @@ func TestSetRemoteTraffic_DefaultsShareAddressFieldsForNewCentralInbound(t *test
 	}
 	if ib.ShareAddrStrategy != "node" || ib.ShareAddr != "" {
 		t.Fatalf("new central inbound share fields = (%q, %q), want (node, empty)", ib.ShareAddrStrategy, ib.ShareAddr)
+	}
+}
+
+// An origin GUID is copied into the inbound row and its index; one a node forwards over
+// the GUID bound is attributed to the reporting node instead of being stored.
+func TestSetRemoteTraffic_RefusesAnOversizedForwardedOrigin(t *testing.T) {
+	setupConflictDB(t)
+	db := database.GetDB()
+	if err := db.Create(&model.Node{Id: 1, Name: "node2", Address: "10.0.0.2", Port: 2053, ApiToken: "t", Guid: "node2-guid"}).Error; err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	snap := &runtime.TrafficSnapshot{Inbounds: []*model.Inbound{{
+		Tag: "in-443-tcp", Enable: true, Port: 443, Protocol: model.VLESS, Settings: `{"clients":[]}`,
+		OriginNodeGuid: strings.Repeat("g", maxPanelGuidLen+1),
+	}}}
+	if _, err := (&InboundService{}).setRemoteTrafficLocked(1, snap, false, false); err != nil {
+		t.Fatalf("setRemoteTrafficLocked: %v", err)
+	}
+	var ib model.Inbound
+	if err := db.Where("tag = ?", "in-443-tcp").First(&ib).Error; err != nil || ib.OriginNodeGuid != "node2-guid" {
+		t.Fatalf("origin = %d bytes (%v), want the reporting node's GUID", len(ib.OriginNodeGuid), err)
 	}
 }

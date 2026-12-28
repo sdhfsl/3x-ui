@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
+	"github.com/mhsanaei/3x-ui/v3/internal/database/dbtest"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 
 	"gorm.io/gorm"
@@ -95,10 +96,7 @@ func initFlowTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	dbDir := t.TempDir()
 	t.Setenv("XUI_DB_FOLDER", dbDir)
-	if err := database.InitDB(filepath.Join(dbDir, "x-ui.db")); err != nil {
-		t.Fatalf("InitDB: %v", err)
-	}
-	t.Cleanup(func() { _ = database.CloseDB() })
+	dbtest.InitDB(t, filepath.Join(dbDir, "x-ui.db"))
 	return database.GetDB()
 }
 
@@ -108,8 +106,8 @@ func TestAddInbound_DisableFlowClampsClientFlow(t *testing.T) {
 
 	in := &model.Inbound{
 		Tag: "dis-add", Enable: true, Port: 52001, Protocol: model.VLESS,
-		StreamSettings: `{"network":"tcp","security":"reality"}`,
-		Settings:       `{"clients":[{"id":"u1","email":"a@x","flow":"` + visionTest + `","subId":"s1","enable":true}]}`,
+		StreamSettings: `{"network":"tcp","security":"reality","realitySettings":{"target":"example.com:443","serverNames":["example.com"],"privateKey":"uP0jDRHlN2lkWl8KF6GkyG8vDcRSoKgBvJqKLkm7vVo","shortIds":[""]}}`,
+		Settings:       `{"decryption":"none","clients":[{"id":"u1","email":"a@x","flow":"` + visionTest + `","subId":"s1","enable":true}]}`,
 		DisableFlow:    true,
 	}
 	if _, _, err := ibSvc.AddInbound(in); err != nil {

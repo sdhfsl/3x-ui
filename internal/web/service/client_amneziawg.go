@@ -7,7 +7,6 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/amneziawg"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/common"
-	wgutil "github.com/mhsanaei/3x-ui/v3/internal/util/wireguard"
 )
 
 // defaultAmneziaWGSubnetBases resolves the /CIDR bases new peer addresses are
@@ -53,19 +52,8 @@ func defaultAmneziaWGClients(settingsJSON string, existing, clients []model.Clie
 	}
 	for i := range clients {
 		c := &clients[i]
-		if c.PrivateKey == "" && c.PublicKey == "" {
-			priv, pub, err := wgutil.GenerateWireguardKeypair()
-			if err != nil {
-				return err
-			}
-			c.PrivateKey = priv
-			c.PublicKey = pub
-		} else if c.PublicKey == "" && c.PrivateKey != "" {
-			pub, err := wgutil.PublicKeyFromPrivate(c.PrivateKey)
-			if err != nil {
-				return err
-			}
-			c.PublicKey = pub
+		if err := defaultTunnelPeerKeypair(c); err != nil {
+			return err
 		}
 		if len(c.AllowedIPs) == 0 {
 			// allowWidening=false: unlike WireGuard's Xray-native inbound,
@@ -93,11 +81,11 @@ func defaultAmneziaWGClients(settingsJSON string, existing, clients []model.Clie
 			if len(normalized) == 0 {
 				return common.NewError("amneziawg: allowedIPs has no usable entry")
 			}
-			if hit := wireguardAllowedIPsCollision(normalized, used); hit != "" {
-				if where := crossInboundUsed[hit]; where != "" {
-					return common.NewError("amneziawg: allowedIPs entry", hit, "is already used by a client on", where)
+			if entry, taken := wireguardAllowedIPsOverlap(normalized, used); taken != "" {
+				if where := crossInboundUsed[taken]; where != "" {
+					return common.NewError("amneziawg: allowedIPs entry", entry, "overlaps", taken, "used by a client on", where)
 				}
-				return common.NewError("amneziawg: allowedIPs entry already used by another client:", hit)
+				return common.NewError("amneziawg: allowedIPs entry", entry, "overlaps", taken, "used by another client")
 			}
 			c.AllowedIPs = normalized
 		}

@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	awgconn "github.com/amnezia-vpn/amneziawg-go/v3/conn"
 	"github.com/amnezia-vpn/amneziawg-go/v3/device"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun/netstack"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/amneziawg"
+	"github.com/mhsanaei/3x-ui/v3/internal/testport"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/wireguard"
 )
 
@@ -78,7 +78,7 @@ func TestSocksRelayAgainstRealXray(t *testing.T) {
 		t.Fatalf("generate client keypair: %v", err)
 	}
 
-	const listenPort = 58715
+	listenPort := freeUDPPort(t)
 	inst := amneziawg.Instance{
 		Id:            4,
 		InterfaceName: "awgtest4",
@@ -153,7 +153,7 @@ func TestSocksRelayAgainstRealXray(t *testing.T) {
 	}
 	defer func() {
 		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+		_ = cmd.Wait()
 	}()
 	waitForPort(t, socksPort)
 
@@ -162,13 +162,8 @@ func TestSocksRelayAgainstRealXray(t *testing.T) {
 	udpRelay := NewUDPRelay(relay, dev.Stack)
 	defer udpRelay.Close()
 
-	AttachTCPForwarder(dev.Stack, func(conn *gonet.TCPConn, dest netip.AddrPort) {
-		srcAddrPort, err := netip.ParseAddrPort(conn.RemoteAddr().String())
-		if err != nil {
-			conn.Close()
-			return
-		}
-		peer, ok := idx.Lookup(srcAddrPort.Addr().Unmap())
+	AttachTCPForwarder(dev.Stack, ownerBySource, func(conn *gonet.TCPConn, src, dest netip.AddrPort) {
+		peer, ok := idx.Lookup(src.Addr().Unmap())
 		if !ok {
 			conn.Close()
 			return
@@ -196,7 +191,7 @@ func TestSocksRelayAgainstRealXray(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client CreateNetTUN: %v", err)
 	}
-	clientDev := device.NewDevice(clientTun, awgconn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+	clientDev := device.NewDevice(clientTun, newListenBind(""), device.NewLogger(device.LogLevelSilent, ""))
 	defer clientDev.Close()
 
 	clientPrivHex, err := wireguard.KeyToHex(clientPriv)
@@ -274,20 +269,10 @@ func TestSocksRelayAgainstRealXray(t *testing.T) {
 		t.Fatalf("UDP echo = %q, want %q (xray log follows)\n%s", gotUDP, udpMsg, xrayLog.String())
 	}
 
-	// Real per-peer stats attribution: stop xray so its log is complete, then
-	// look for both directions' counters keyed by the peer's real email --
-	// the exact proof Finding 3 established manually in Phase 0.
-	_ = cmd.Process.Kill()
-	_, _ = cmd.Process.Wait()
-	log := xrayLog.String()
-	wantUp := fmt.Sprintf("user>>>%s>>>traffic>>>uplink", wantEmail)
-	wantDown := fmt.Sprintf("user>>>%s>>>traffic>>>downlink", wantEmail)
-	if !strings.Contains(log, wantUp) {
-		t.Errorf("xray log missing uplink stats counter %q\nfull log:\n%s", wantUp, log)
-	}
-	if !strings.Contains(log, wantDown) {
-		t.Errorf("xray log missing downlink stats counter %q\nfull log:\n%s", wantDown, log)
-	}
+	waitForXrayCounters(t, &xrayLog,
+		fmt.Sprintf("user>>>%s>>>traffic>>>uplink", wantEmail),
+		fmt.Sprintf("user>>>%s>>>traffic>>>downlink", wantEmail),
+	)
 }
 
 // TestManagerEnsureAutomaticallyWiresRelay is Phase 3's own real proof: unlike
@@ -311,7 +296,7 @@ func TestManagerEnsureAutomaticallyWiresRelay(t *testing.T) {
 	}
 
 	const wantEmail = "manager-e2e-peer@example.com"
-	const listenPort = 58716
+	listenPort := freeUDPPort(t)
 	const inboundID = 5
 
 	tcpEcho, tcpEchoAddr := startTCPEcho(t, localIP)
@@ -398,7 +383,7 @@ func TestManagerEnsureAutomaticallyWiresRelay(t *testing.T) {
 	}
 	defer func() {
 		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+		_ = cmd.Wait()
 	}()
 	waitForPort(t, socksPort)
 
@@ -421,7 +406,7 @@ func TestManagerEnsureAutomaticallyWiresRelay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client CreateNetTUN: %v", err)
 	}
-	clientDev := device.NewDevice(clientTun, awgconn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+	clientDev := device.NewDevice(clientTun, newListenBind(""), device.NewLogger(device.LogLevelSilent, ""))
 	defer clientDev.Close()
 
 	clientPrivHex, err := wireguard.KeyToHex(clientPriv)
@@ -468,12 +453,23 @@ func TestManagerEnsureAutomaticallyWiresRelay(t *testing.T) {
 		t.Errorf("TCP echo = %q, want %q", buf, tcpMsg)
 	}
 
-	_ = cmd.Process.Kill()
-	_, _ = cmd.Process.Wait()
-	log := xrayLog.String()
-	wantUp := fmt.Sprintf("user>>>%s>>>traffic>>>uplink", wantEmail)
-	if !strings.Contains(log, wantUp) {
-		t.Errorf("xray log missing uplink stats counter %q (Manager.Ensure's automatic relay wiring may not be attributing traffic correctly)\nfull log:\n%s", wantUp, log)
+	waitForXrayCounters(t, &xrayLog, fmt.Sprintf("user>>>%s>>>traffic>>>uplink", wantEmail))
+}
+
+func waitForXrayCounters(t *testing.T, log *syncBuffer, counters ...string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for _, counter := range counters {
+		for {
+			output := log.String()
+			if strings.Contains(output, counter) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("xray log missing stats counter %q\nfull log:\n%s", counter, output)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 }
 
@@ -593,12 +589,21 @@ func (s *syncBuffer) String() string {
 
 func freePort(t *testing.T) int {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	return l.Addr().(*net.TCPAddr).Port
+	return testport.TCP(t)
+}
+
+// freeUDPPort asks the OS for a free loopback UDP port: a fixed one sits in the
+// Linux ephemeral range, where any concurrent :0 socket can already hold it.
+func freeUDPPort(tb testing.TB) int {
+	tb.Helper()
+	return testport.UDP(tb)
+}
+
+// freeTCPUDPPort finds a loopback port free for both protocols, since a port
+// forward binds a TCP and a UDP listener on the same number.
+func freeTCPUDPPort(t *testing.T) int {
+	t.Helper()
+	return testport.TCPAndUDP(t)
 }
 
 func waitForPort(t *testing.T, port int) {

@@ -17,13 +17,18 @@ import {
 import type { ColumnsType } from 'antd/es/table';
 
 import { useGeodataCategories, useGeodataEntries, useGeodataFiles } from '@/api/queries/useGeodata';
+import { useDatepicker } from '@/hooks/useDatepicker';
 import { canonicalToken, mergeSelection, selectionFromValue, tokenFor } from '@/lib/xray/geoTokens';
-import { SizeFormatter } from '@/utils';
+import { IntlUtil, SizeFormatter } from '@/utils';
 import type { GeoCategory, GeoEntry, GeoFile, GeoKind } from '@/generated/types';
 
 import './GeoBrowserModal.css';
 
 const ENTRY_PAGE_SIZE = 100;
+
+// Attributes are dropped server-side, so kind:value repeats within real
+// geosite categories; the page position is the only unique row key.
+type GeoEntryRow = GeoEntry & { position: number };
 const CATEGORY_SCROLL_HEIGHT = 438;
 const ENTRY_FILTER_DELAY = 500;
 
@@ -60,7 +65,9 @@ export default function GeoBrowserModal({
   onApply,
   onClose,
 }: GeoBrowserModalProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const { datepicker } = useDatepicker();
+  const count = useMemo(() => new Intl.NumberFormat(i18n.language), [i18n.language]);
   const [file, setFile] = useState<string | undefined>(undefined);
   const [categoryQuery, setCategoryQuery] = useState('');
   const [activeCode, setActiveCode] = useState<string | undefined>(undefined);
@@ -218,13 +225,18 @@ export default function GeoBrowserModal({
         dataIndex: 'entries',
         align: 'right',
         width: 90,
-        render: (entries: number) => <span className="geo-count">{entries.toLocaleString()}</span>,
+        render: (entries: number) => <span className="geo-count">{count.format(entries)}</span>,
       },
     ],
-    [t],
+    [t, count],
   );
 
-  const entryColumns: ColumnsType<GeoEntry> = useMemo(
+  const entryRows: GeoEntryRow[] = useMemo(
+    () => (entriesQuery.data?.items ?? []).map((entry, position) => ({ ...entry, position })),
+    [entriesQuery.data],
+  );
+
+  const entryColumns: ColumnsType<GeoEntryRow> = useMemo(
     () => [
       {
         dataIndex: 'kind',
@@ -253,9 +265,9 @@ export default function GeoBrowserModal({
 
   const meta = activeFile
     ? t('pages.xray.geoBrowser.fileMeta', {
-        count: activeFile.categories.toLocaleString(),
+        count: count.format(activeFile.categories),
         size: SizeFormatter.sizeFormat(activeFile.size),
-        date: new Date(activeFile.modifiedAt).toLocaleString(),
+        date: IntlUtil.formatDate(activeFile.modifiedAt, datepicker),
       })
     : '';
 
@@ -267,7 +279,7 @@ export default function GeoBrowserModal({
           ? 'pages.xray.geoBrowser.subnetsCount'
           : 'pages.xray.geoBrowser.entriesCount',
         {
-          count: activeCategory.entries.toLocaleString(),
+          count: count.format(activeCategory.entries),
         },
       )
     : '';
@@ -323,6 +335,7 @@ export default function GeoBrowserModal({
               value={categoryQuery}
               onChange={(event) => setCategoryQuery(event.target.value)}
               placeholder={t('pages.xray.geoBrowser.searchCategory')}
+              aria-label={t('pages.xray.geoBrowser.searchCategory')}
               allowClear
             />
             <Button
@@ -331,7 +344,7 @@ export default function GeoBrowserModal({
               }
               disabled={visibleCategories.length === 0}
             >
-              {`${t('pages.xray.geoBrowser.selectFound')} (${visibleCategories.length.toLocaleString()})`}
+              {`${t('pages.xray.geoBrowser.selectFound')} (${count.format(visibleCategories.length)})`}
             </Button>
             <span className="geo-meta">{meta}</span>
           </div>
@@ -383,6 +396,7 @@ export default function GeoBrowserModal({
                       value={entryQuery}
                       onChange={(event) => setEntryQuery(event.target.value)}
                       placeholder={t('pages.xray.geoBrowser.searchEntries')}
+                      aria-label={t('pages.xray.geoBrowser.searchEntries')}
                       allowClear
                       className="geo-entry-filter"
                     />
@@ -391,9 +405,9 @@ export default function GeoBrowserModal({
                     <Table
                       size="small"
                       showHeader={false}
-                      rowKey={(entry, index) => `${entry.value}-${index}`}
+                      rowKey="position"
                       columns={entryColumns}
-                      dataSource={entriesQuery.data?.items ?? []}
+                      dataSource={entryRows}
                       loading={entriesQuery.isLoading}
                       locale={{
                         emptyText: entriesQuery.isError
@@ -413,9 +427,9 @@ export default function GeoBrowserModal({
                       onChange={setEntryPage}
                       showTotal={(total, range) =>
                         t('pages.xray.geoBrowser.shownRange', {
-                          from: range[0].toLocaleString(),
-                          to: range[1].toLocaleString(),
-                          total: total.toLocaleString(),
+                          from: count.format(range[0]),
+                          to: count.format(range[1]),
+                          total: count.format(total),
                         })
                       }
                     />

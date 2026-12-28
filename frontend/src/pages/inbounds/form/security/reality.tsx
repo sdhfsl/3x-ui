@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { NativeSelect } from '@/components/form/NativeSelect';
+import { useState, useId } from 'react';
 import { useFormContext, useWatch } from 'react-hook-form';
 import { useTranslation } from 'react-i18next';
 import {
@@ -17,14 +18,17 @@ import {
 import { RadarChartOutlined, ReloadOutlined, SearchOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 
-import { FormField } from '@/components/form/rhf';
-import { UTLS_FINGERPRINT } from '@/schemas/primitives';
+import { selectTagRender } from '@/components/form';
+import { FormField, RegeneratableInputField } from '@/components/form/rhf';
+import { REALITY_FINGERPRINTS } from '@/schemas/primitives';
 import {
   validateRealityClientVer,
   validateRealityMaxClientVer,
   validateRealityTarget,
 } from '@/lib/xray/stream-wire-normalize';
-import type { RealityScanResult } from '@/generated/types';
+import type { RealityScanResult, RealityWatchEntry } from '@/generated/types';
+import type { MessageInstance } from 'antd/es/message/interface';
+import RealityWatchSection from './RealityWatchSection';
 import RealityTargetScannerModal, {
   MLDSA65_MIN_CERT_CHAIN_BYTES,
 } from './RealityTargetScannerModal';
@@ -42,6 +46,11 @@ interface RealityFormProps {
   clearRealityKeypair: () => void;
   genMldsa65: () => void;
   clearMldsa65: () => void;
+  inboundId?: number | null;
+  onNode?: boolean;
+  messageApi?: MessageInstance;
+  onWatchDraftChange?: (entry: RealityWatchEntry) => void;
+  onWatchSwitched?: (target: string, serverNames: string[]) => void;
 }
 
 export default function RealityForm({
@@ -57,8 +66,14 @@ export default function RealityForm({
   clearRealityKeypair,
   genMldsa65,
   clearMldsa65,
+  inboundId = null,
+  onNode = false,
+  messageApi,
+  onWatchDraftChange,
+  onWatchSwitched,
 }: RealityFormProps) {
   const { t } = useTranslation();
+  const uid = useId();
   const { getFieldState, trigger } = useFormContext();
   const [scannerOpen, setScannerOpen] = useState(false);
   const mldsa65Seed = useWatch({ name: 'streamSettings.realitySettings.mldsa65Seed' });
@@ -93,6 +108,12 @@ export default function RealityForm({
   };
   return (
     <>
+      <Alert
+        type="info"
+        showIcon
+        style={{ marginBottom: 12 }}
+        title={t('pages.inbounds.form.realityMlkemNote')}
+      />
       <FormField
         name={['streamSettings', 'realitySettings', 'show']}
         label={t('pages.inbounds.form.show')}
@@ -104,15 +125,16 @@ export default function RealityForm({
         name={['streamSettings', 'realitySettings', 'xver']}
         label={t('pages.inbounds.form.xver')}
       >
-        <InputNumber min={0} />
+        <InputNumber min={0} max={2} />
       </FormField>
       <FormField
         name={['streamSettings', 'realitySettings', 'settings', 'fingerprint']}
         label="uTLS"
       >
-        <Select options={Object.values(UTLS_FINGERPRINT).map((fp) => ({ value: fp, label: fp }))} />
+        <NativeSelect options={REALITY_FINGERPRINTS.map((fp) => ({ value: fp, label: fp }))} />
       </FormField>
       <Form.Item
+        htmlFor={`${uid}-target`}
         label={t('pages.inbounds.form.target')}
         tooltip={t('pages.inbounds.form.realityTargetHint')}
       >
@@ -127,19 +149,27 @@ export default function RealityForm({
               },
             }}
           >
-            <Input style={{ flex: 1 }} placeholder="example.com:443" />
+            <Input
+              id={`${uid}-target`}
+              aria-describedby={`${uid}-target-hint`}
+              style={{ flex: 1 }}
+              placeholder="example.com:443"
+            />
           </FormField>
           <Button
-            icon={<RadarChartOutlined />}
+            icon={<RadarChartOutlined aria-hidden />}
             loading={scanning}
             onClick={() => scanRealityTarget()}
           >
             {t('pages.inbounds.form.scan')}
           </Button>
-          <Button icon={<SearchOutlined />} onClick={() => setScannerOpen(true)}>
+          <Button icon={<SearchOutlined aria-hidden />} onClick={() => setScannerOpen(true)}>
             {t('pages.inbounds.form.findTargets')}
           </Button>
         </Space.Compact>
+        <span id={`${uid}-target-hint`} hidden>
+          {t('pages.inbounds.form.realityTargetHint')}
+        </span>
       </Form.Item>
       {scanResult && (
         <Form.Item label=" " colon={false}>
@@ -198,7 +228,12 @@ export default function RealityForm({
         </Form.Item>
       )}
       <FormField label="SNI" name={['streamSettings', 'realitySettings', 'serverNames']}>
-        <Select mode="tags" tokenSeparators={[',']} style={{ width: '100%' }} />
+        <Select
+          mode="tags"
+          tagRender={selectTagRender}
+          tokenSeparators={[',']}
+          style={{ width: '100%' }}
+        />
       </FormField>
       <FormField
         name={['streamSettings', 'realitySettings', 'maxTimediff']}
@@ -235,33 +270,30 @@ export default function RealityForm({
       >
         <Input placeholder="x.y.z" />
       </FormField>
-      <Form.Item label={t('pages.inbounds.form.shortIds')}>
+      <Form.Item htmlFor={`${uid}-shortIds`} label={t('pages.inbounds.form.shortIds')}>
         <Space.Compact block style={{ display: 'flex' }}>
           <FormField name={['streamSettings', 'realitySettings', 'shortIds']} noStyle>
-            <Select mode="tags" tokenSeparators={[',']} style={{ flex: 1 }} />
+            <Select
+              id={`${uid}-shortIds`}
+              mode="tags"
+              tagRender={selectTagRender}
+              tokenSeparators={[',']}
+              style={{ flex: 1 }}
+            />
           </FormField>
           <Button
             aria-label={t('regenerate')}
-            icon={<ReloadOutlined />}
+            icon={<ReloadOutlined aria-hidden />}
             onClick={randomizeShortIds}
           />
         </Space.Compact>
       </Form.Item>
-      <Form.Item
+      <RegeneratableInputField
+        name={['streamSettings', 'realitySettings', 'settings', 'spiderX']}
         label={t('pages.inbounds.form.spiderX')}
         tooltip={t('pages.inbounds.form.spiderXHint')}
-      >
-        <Space.Compact block style={{ display: 'flex' }}>
-          <FormField name={['streamSettings', 'realitySettings', 'settings', 'spiderX']} noStyle>
-            <Input style={{ flex: 1 }} />
-          </FormField>
-          <Button
-            aria-label={t('regenerate')}
-            icon={<ReloadOutlined />}
-            onClick={randomizeSpiderX}
-          />
-        </Space.Compact>
-      </Form.Item>
+        onRegenerate={randomizeSpiderX}
+      />
       <FormField
         name={['streamSettings', 'realitySettings', 'settings', 'publicKey']}
         label={t('pages.inbounds.publicKey')}
@@ -353,6 +385,15 @@ export default function RealityForm({
             ),
           },
         ]}
+      />
+      <RealityWatchSection
+        key={inboundId ?? 'draft'}
+        inboundId={inboundId}
+        onNode={onNode}
+        scanRealityCandidates={scanRealityCandidates}
+        message={messageApi}
+        onDraftChange={onWatchDraftChange}
+        onSwitched={onWatchSwitched}
       />
       <RealityTargetScannerModal
         open={scannerOpen}

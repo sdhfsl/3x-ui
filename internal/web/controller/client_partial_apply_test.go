@@ -3,17 +3,21 @@ package controller
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
+	"github.com/mhsanaei/3x-ui/v3/internal/database/dbtest"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/entity"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
+	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 )
 
 // seedPartlyApplyingClient puts one client on two inbounds and corrupts the second
@@ -22,10 +26,7 @@ func seedPartlyApplyingClient(t *testing.T, email string, basePort int) (healthy
 	t.Helper()
 	dbDir := t.TempDir()
 	t.Setenv("XUI_DB_FOLDER", dbDir)
-	if err := database.InitDB(filepath.Join(dbDir, "x-ui.db")); err != nil {
-		t.Fatalf("InitDB: %v", err)
-	}
-	t.Cleanup(func() { _ = database.CloseDB() })
+	dbtest.InitDB(t, filepath.Join(dbDir, "x-ui.db"))
 
 	db := database.GetDB()
 	ids := make([]int, 0, 2)
@@ -121,6 +122,107 @@ func TestDeleteHandlerFlagsRestartOnPartialApply(t *testing.T) {
 	assertPartialApply(t, w)
 	if !a.xrayService.IsNeedRestartAndSetFalse() {
 		t.Fatal("a partly-applied client delete left Xray unflagged for restart")
+	}
+}
+
+func TestBulkDeleteHandlerRestartsAfterFailedFinalization(t *testing.T) {
+	const email = "bulk-finalize-partial@example.com"
+	healthy, broken := seedPartlyApplyingClient(t, email, 43350)
+	db := database.GetDB()
+	var inbound model.Inbound
+	if err := db.First(&inbound, healthy).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&model.Inbound{}).Where("id = ?", broken).Update("settings", inbound.Settings).Error; err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("injected final bulk cleanup failure")
+	const hook = "test:controller_bulk_finalize"
+	callback := db.Callback().Delete()
+	if err := callback.After("gorm:delete").Register(hook, func(tx *gorm.DB) {
+		if tx.Statement.Table == "client_global_traffics" && tx.Error == nil {
+			tx.AddError(failure)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = callback.Remove(hook) })
+	a := &ClientController{}
+	a.xrayService.IsNeedRestartAndSetFalse()
+	router := gin.New()
+	router.POST(groupAPI+"/bulkDel", a.bulkDelete)
+	w := groupAPIRequest(router, http.MethodPost, "/bulkDel", `{"emails":["`+email+`"]}`)
+	var msg struct {
+		Success bool
+		Obj     service.BulkDeleteResult
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &msg); err != nil || msg.Success ||
+		msg.Obj.Deleted != 0 || msg.Obj.SkippedCount != 1 || len(msg.Obj.Skipped) != 1 ||
+		msg.Obj.Skipped[0].Email != email || msg.Obj.Skipped[0].Reason != failure.Error() {
+		t.Fatalf("partial bulk delete response %s: %v", w.Body, err)
+	}
+	if !a.xrayService.IsNeedRestartAndSetFalse() {
+		t.Fatal("committed local detach lost its restart when finalization failed")
+	}
+	record, err := (&service.ClientService{}).GetRecordByEmail(nil, email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	links, err := (&service.ClientService{}).GetInboundIdsForRecord(record.Id)
+	if err != nil || len(links) != 0 {
+		t.Fatalf("committed detach: links=%v, err=%v", links, err)
+	}
+	var traffic int64
+	if err := db.Model(&xray.ClientTraffic{}).Where("email = ?", email).Count(&traffic).Error; err != nil || traffic != 1 {
+		t.Fatalf("rolled-back final cleanup: traffic rows=%d, err=%v", traffic, err)
+	}
+}
+
+// TestImportHandlerFlagsRestartWhenTrafficRestoreFails: the traffic restore runs
+// after the clients are committed, so its failure must not discard their restart.
+func TestImportHandlerFlagsRestartWhenTrafficRestoreFails(t *testing.T) {
+	dbDir := t.TempDir()
+	t.Setenv("XUI_DB_FOLDER", dbDir)
+	dbtest.InitDB(t, filepath.Join(dbDir, "x-ui.db"))
+	db := database.GetDB()
+	ib := &model.Inbound{
+		UserId: 1, Enable: true, Port: 43340, Tag: "in-import-partial",
+		Protocol: model.VLESS, Settings: `{"clients": []}`,
+		StreamSettings: `{"network":"tcp","security":"none"}`,
+	}
+	if err := db.Create(ib).Error; err != nil {
+		t.Fatalf("create inbound: %v", err)
+	}
+	trigger := `CREATE TRIGGER fail_traffic_restore BEFORE UPDATE OF up ON client_traffics
+		BEGIN SELECT RAISE(ABORT, 'injected traffic restore failure'); END`
+	if err := db.Exec(trigger).Error; err != nil {
+		t.Fatalf("create failure trigger: %v", err)
+	}
+
+	const email = "import-partial@example.com"
+	data, err := json.Marshal([]service.ClientCreatePayload{{
+		Client:     model.Client{Email: email, SubID: "sub-import-partial", Enable: true},
+		InboundIds: []int{ib.Id},
+		Traffic:    &service.ClientPortableTraffic{Up: 5, Down: 6},
+	}})
+	if err != nil {
+		t.Fatalf("marshal import data: %v", err)
+	}
+	a := &ClientController{}
+	a.xrayService.IsNeedRestartAndSetFalse()
+	c, w := postCtx(t, "", importClientsRequest{Data: string(data)})
+	a.importClients(c)
+
+	assertPartialApply(t, w)
+	var created int64
+	if err := db.Model(&model.ClientRecord{}).Where("email = ?", email).Count(&created).Error; err != nil {
+		t.Fatalf("count imported client: %v", err)
+	}
+	if created != 1 {
+		t.Fatalf("imported client count=%d, want 1 committed before the restore failed", created)
+	}
+	if !a.xrayService.IsNeedRestartAndSetFalse() {
+		t.Fatal("a failed traffic restore left the imported clients' Xray restart unflagged")
 	}
 }
 

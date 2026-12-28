@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { NativeSelect } from '@/components/form/NativeSelect';
+import { useState, useId } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Button, Form, Input, InputNumber, Select, Space, Typography } from 'antd';
+import { Button, Form, Input, InputNumber, Space, Typography } from 'antd';
 import { Controller, useFormContext } from 'react-hook-form';
 
 import { FormField } from '@/components/form/rhf';
@@ -10,8 +11,7 @@ interface VlessFieldsProps {
   saving: boolean;
   selectedVlessAuth: string;
   vlessAuthKind: VlessAuthKind | null;
-  network: string;
-  security: string;
+  visionCapable: boolean;
   getNewVlessEnc: (kind: VlessAuthKind) => void;
   clearVlessEnc: () => void;
 }
@@ -20,12 +20,12 @@ export default function VlessFields({
   saving,
   selectedVlessAuth,
   vlessAuthKind,
-  network,
-  security,
+  visionCapable,
   getNewVlessEnc,
   clearVlessEnc,
 }: VlessFieldsProps) {
   const { t } = useTranslation();
+  const uid = useId();
   const { control } = useFormContext();
   const [authKind, setAuthKind] = useState<VlessAuthKind>(vlessAuthKind ?? 'x25519');
 
@@ -47,9 +47,10 @@ export default function VlessFields({
       <FormField name={['settings', 'encryption']} label={t('pages.inbounds.encryption')}>
         <Input />
       </FormField>
-      <Form.Item label={t('pages.inbounds.vlessAuthGenerate')}>
+      <Form.Item htmlFor={`${uid}-authKind`} label={t('pages.inbounds.vlessAuthGenerate')}>
         <Space size={8} wrap>
-          <Select
+          <NativeSelect
+            id={`${uid}-authKind`}
             value={authKind}
             onChange={(v) => setAuthKind(v)}
             options={authOptions}
@@ -66,7 +67,7 @@ export default function VlessFields({
           {t('pages.inbounds.vlessAuthSelected', { auth: selectedVlessAuth })}
         </Typography.Text>
       </Form.Item>
-      {network === 'tcp' && (security === 'tls' || security === 'reality') && (
+      {visionCapable && (
         <Form.Item
           label={t('pages.inbounds.form.visionTestseed')}
           extra="Applies only to clients using the xtls-rprx-vision flow; ignored otherwise."
@@ -80,7 +81,8 @@ export default function VlessFields({
                 defaultValue={def}
                 render={({ field }) => (
                   <InputNumber
-                    min={1}
+                    aria-label={`${t('pages.inbounds.form.visionTestseed')} ${i + 1}`}
+                    min={i % 2}
                     style={{ width: '25%' }}
                     value={field.value as number}
                     onChange={field.onChange}

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, it, expect } from 'vitest';
 import {
   buildSubscriptionUrls,
@@ -66,6 +67,28 @@ const vlessClient: SubClient = {
 };
 
 describe('buildShareLinks', () => {
+  it('includes VMess REALITY fields without adding them to TLS links', () => {
+    const client = {
+      ...vlessClient,
+      protocol: 'vmess',
+      network: 'grpc',
+      serviceName: 'vm-svc',
+    } as const;
+    const [reality, tls] = buildShareLinks([client, { ...client, security: 'tls' }]).map(parseLink);
+    expect(reality.params).toMatchObject({
+      tls: 'reality',
+      net: 'grpc',
+      path: 'vm-svc',
+      sni: 'www.microsoft.com',
+      fp: 'chrome',
+      pbk: 'PBK',
+      sid: 'ab',
+    });
+    expect(tls.params.tls).toBe('tls');
+    expect(tls.params).not.toHaveProperty('pbk');
+    expect(tls.params).not.toHaveProperty('sid');
+  });
+
   it('builds a vless link that round-trips through parseLink', () => {
     const [link] = buildShareLinks([vlessClient]);
     const parsed = parseLink(link);
@@ -74,6 +97,7 @@ describe('buildShareLinks', () => {
     expect(parsed.port).toBe(443);
     expect(parsed.credential).toBe('11111111-2222-3333-4444-555555555555');
     expect(parsed.params.security).toBe('reality');
+    expect(parsed.params['support-x25519mlkem768']).toBe('true');
     expect(parsed.name).toBe('HK-01');
   });
 });
@@ -120,6 +144,24 @@ describe('buildJsonSubscription', () => {
     expect(cfg.remarks).toBe('HK-01');
   });
 
+  // A key the panel drops from its template stays behind in this copy, deprecation warning and all.
+  it("carries the panel's embedded template around the proxy outbound", () => {
+    const template = JSON.parse(
+      readFileSync(new URL('../../../internal/sub/default.json', import.meta.url), 'utf8'),
+    );
+    const cfg = JSON.parse(buildJsonSubscription([vlessClient]));
+    expect(cfg.outbounds.slice(1)).toEqual(template.outbounds);
+    expect({ ...cfg, remarks: '', outbounds: template.outbounds }).toEqual(template);
+  });
+
+  it('keeps the Mihomo-only ML-KEM hint out of the Xray realitySettings', () => {
+    const cfg = JSON.parse(buildJsonSubscription([vlessClient]));
+    expect(cfg.outbounds[0].streamSettings.realitySettings.publicKey).toBe(vlessClient.publicKey);
+    expect(cfg.outbounds[0].streamSettings.realitySettings).not.toHaveProperty(
+      'supportX25519Mlkem768',
+    );
+  });
+
   it('uses the iOS-compatible SOCKS inbound while preserving the mixed tag and HTTP inbound', () => {
     const cfg = JSON.parse(buildJsonSubscription([vlessClient]));
     const socks = cfg.inbounds.find((inbound: { port: number }) => inbound.port === 10808);
@@ -134,7 +176,7 @@ describe('buildJsonSubscription', () => {
     expect(http).toMatchObject({ listen: '127.0.0.1', protocol: 'http' });
   });
 
-  it('trojan uses servers[] with a password and no method', () => {
+  it('trojan is flat with a password and no method', () => {
     const trojan: SubClient = {
       protocol: 'trojan',
       remark: 'T',
@@ -145,12 +187,12 @@ describe('buildJsonSubscription', () => {
       security: 'tls',
     };
     const cfg = JSON.parse(buildJsonSubscription([trojan]));
-    const server = cfg.outbounds[0].settings.servers[0];
+    const server = cfg.outbounds[0].settings;
     expect(server.password).toBe('pw');
     expect('method' in server).toBe(false);
   });
 
-  it('shadowsocks servers[] include a method', () => {
+  it('shadowsocks includes a method', () => {
     const ss: SubClient = {
       protocol: 'ss',
       remark: 'S',
@@ -161,7 +203,7 @@ describe('buildJsonSubscription', () => {
     };
     const cfg = JSON.parse(buildJsonSubscription([ss]));
     expect(cfg.outbounds[0].protocol).toBe('shadowsocks');
-    expect(cfg.outbounds[0].settings.servers[0].method).toBe('aes-256-gcm');
+    expect(cfg.outbounds[0].settings.method).toBe('aes-256-gcm');
   });
 
   it('emits an array for multiple clients', () => {

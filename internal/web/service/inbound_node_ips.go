@@ -1,13 +1,18 @@
 package service
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
+	"errors"
+	"slices"
 	"sort"
 	"time"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -18,9 +23,7 @@ import (
 // observations under its panelGuid, and the master merges every node's
 // guid-keyed report — never mixing in IPs a parent pushed down.
 
-// mergeModelClientIpEntries unions old and incoming observations, drops anything
-// older than cutoff, keeps the newest timestamp per IP, and sorts newest-first.
-// It mirrors mergeClientIpEntries but operates on the exported wire type.
+// Attribution excludes empty addresses and keeps each fresh IP's maximum timestamp.
 func mergeModelClientIpEntries(old, incoming []model.ClientIpEntry, cutoff int64) []model.ClientIpEntry {
 	ipMap := make(map[string]int64, len(old)+len(incoming))
 	for _, e := range old {
@@ -41,31 +44,31 @@ func mergeModelClientIpEntries(old, incoming []model.ClientIpEntry, cutoff int64
 	for ip, ts := range ipMap {
 		out = append(out, model.ClientIpEntry{IP: ip, Timestamp: ts})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Timestamp > out[j].Timestamp })
 	return out
 }
 
-// upsertNodeClientIps folds a guid's per-email observations into NodeClientIp,
-// merging with whatever is already stored for that (guid, email) and dropping
-// stale entries. Empty merged results delete the row so the table stays bounded.
+// Stay under SQLite's 999-parameter limit with up to five binds per row,
+// including the compare-and-set predicate.
+const nodeClientIpWriteBatch = 190
+
+var errNodeClientIpConflict = errors.New("node client IP attribution changed during merge")
+
+type nodeClientIpChange struct {
+	email    string
+	ips      string
+	previous *model.NodeClientIp
+}
+
+// upsertNodeClientIps merges fresh observations in email order and retries
+// the whole GUID after a concurrent write so no partial merge is committed.
 func upsertNodeClientIps(guid string, perEmail map[string][]model.ClientIpEntry) error {
+	return mergeNodeClientIpAttribution(database.GetDB(), nil, guid, perEmail)
+}
+
+func mergeNodeClientIpAttribution(db *gorm.DB, reporter *model.Node, guid string, perEmail map[string][]model.ClientIpEntry) error {
 	if guid == "" || len(perEmail) == 0 {
 		return nil
 	}
-	db := database.GetDB()
-	cutoff := time.Now().Unix() - clientIpStaleAfterSeconds
-
-	var existing []model.NodeClientIp
-	if err := db.Where("node_guid = ?", guid).Find(&existing).Error; err != nil {
-		return err
-	}
-	existingByEmail := make(map[string]*model.NodeClientIp, len(existing))
-	for i := range existing {
-		existingByEmail[existing[i].Email] = &existing[i]
-	}
-
-	// Deterministic row order keeps concurrent guid merges from deadlocking on
-	// Postgres (40P01) — same discipline as MergeInboundClientIps.
 	emails := make([]string, 0, len(perEmail))
 	for email := range perEmail {
 		if email != "" {
@@ -74,47 +77,150 @@ func upsertNodeClientIps(guid string, perEmail map[string][]model.ClientIpEntry)
 	}
 	sort.Strings(emails)
 
-	tx := db.Begin()
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
+	cutoff := time.Now().Unix() - clientIpStaleAfterSeconds
+	for range ClientIpCasRetries {
+		changes, err := planNodeClientIpChanges(db, guid, emails, perEmail, cutoff)
+		if err != nil || len(changes) == 0 {
+			return err
 		}
-	}()
-
-	for _, email := range emails {
-		incoming := perEmail[email]
-		var old []model.ClientIpEntry
-		if cur, ok := existingByEmail[email]; ok && cur.Ips != "" {
-			_ = json.Unmarshal([]byte(cur.Ips), &old)
-		}
-		merged := mergeModelClientIpEntries(old, incoming, cutoff)
-		if len(merged) == 0 {
-			// Nothing fresh: drop any stale row so attribution doesn't linger.
-			if _, ok := existingByEmail[email]; ok {
-				if err := tx.Where("node_guid = ? AND email = ?", guid, email).
-					Delete(&model.NodeClientIp{}).Error; err != nil {
-					tx.Rollback()
+		err = db.Transaction(func(tx *gorm.DB) error {
+			if reporter != nil {
+				if err := lockOnlineNodeIPReporter(tx, reporter); err != nil {
 					return err
 				}
 			}
-			continue
-		}
-		b, _ := json.Marshal(merged)
-		row := model.NodeClientIp{NodeGuid: guid, Email: email, Ips: string(b)}
-		if err := tx.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "node_guid"}, {Name: "email"}},
-			DoUpdates: clause.AssignmentColumns([]string{"ips"}),
-		}).Create(&row).Error; err != nil {
-			tx.Rollback()
+			return applyNodeClientIpChanges(tx, guid, changes)
+		})
+		if !errors.Is(err, errNodeClientIpConflict) {
 			return err
 		}
 	}
-	return tx.Commit().Error
+	return errNodeClientIpConflict
 }
 
-// RecordLocalClientIps stores this panel's own Xray observations under its
-// panelGuid. Called by check_client_ip_job each scan with the live per-email IPs
-// the local core reported.
+func planNodeClientIpChanges(db *gorm.DB, guid string, emails []string, perEmail map[string][]model.ClientIpEntry, cutoff int64) ([]nodeClientIpChange, error) {
+	var existing []model.NodeClientIp
+	if err := db.Where("node_guid = ?", guid).Find(&existing).Error; err != nil {
+		return nil, err
+	}
+	existingByEmail := make(map[string]*model.NodeClientIp, len(existing))
+	for i := range existing {
+		existingByEmail[existing[i].Email] = &existing[i]
+	}
+
+	changes := make([]nodeClientIpChange, 0, len(emails))
+	for _, email := range emails {
+		previous := existingByEmail[email]
+		var old []model.ClientIpEntry
+		if previous != nil && previous.Ips != "" {
+			_ = json.Unmarshal([]byte(previous.Ips), &old)
+		}
+		merged := mergeModelClientIpEntries(old, perEmail[email], cutoff)
+		if len(merged) == 0 {
+			if previous != nil {
+				changes = append(changes, nodeClientIpChange{email: email, previous: previous})
+			}
+			continue
+		}
+		encoded, err := model.MarshalClientIpEntries(merged)
+		if err != nil {
+			return nil, err
+		}
+		if previous == nil || previous.Ips != encoded {
+			changes = append(changes, nodeClientIpChange{email: email, ips: encoded, previous: previous})
+		}
+	}
+	return changes, nil
+}
+
+func applyNodeClientIpChanges(tx *gorm.DB, guid string, changes []nodeClientIpChange) error {
+	for start := 0; start < len(changes); {
+		deleting := changes[start].ips == ""
+		end := start + 1
+		// A multi-row DELETE does not guarantee row-lock order on PostgreSQL.
+		for !deleting && end < min(start+nodeClientIpWriteBatch, len(changes)) && changes[end].ips != "" {
+			end++
+		}
+		batch := changes[start:end]
+		expected := make([]clause.Expression, 0, len(batch))
+		previousIDs := make(map[string]int, len(batch))
+		for _, change := range batch {
+			if change.previous != nil {
+				expected = append(expected, nodeClientIpSnapshot(*change.previous))
+				previousIDs[change.email] = change.previous.Id
+			}
+		}
+		var result *gorm.DB
+		var rows []model.NodeClientIp
+		if deleting {
+			result = tx.Where(expected[0]).Delete(&model.NodeClientIp{})
+		} else {
+			rows = make([]model.NodeClientIp, 0, len(batch))
+			for _, change := range batch {
+				rows = append(rows, model.NodeClientIp{NodeGuid: guid, Email: change.email, Ips: change.ips})
+			}
+			conflict := clause.OnConflict{
+				Columns:   []clause.Column{{Name: "node_guid"}, {Name: "email"}},
+				DoNothing: len(expected) == 0,
+			}
+			// For DO NOTHING, GORM skips nonzero RETURNING fields in the
+			// input slice. Only the generated ID starts out unset.
+			returning := clause.Returning{Columns: []clause.Column{{Name: "id"}}}
+			if !conflict.DoNothing {
+				conflict.DoUpdates = clause.AssignmentColumns([]string{"ips"})
+				conflict.Where = clause.Where{Exprs: []clause.Expression{clause.Or(expected...)}}
+				returning.Columns = append(returning.Columns, clause.Column{Name: "email"})
+			}
+			result = tx.Clauses(conflict, returning).Create(&rows)
+		}
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != int64(len(batch)) {
+			return errNodeClientIpConflict
+		}
+		// An existing row can be deleted after the read. A replacement ID
+		// requires a retry so the new row cannot inherit the deleted IPs.
+		for _, row := range rows {
+			if id, existed := previousIDs[row.Email]; existed && row.Id != id {
+				return errNodeClientIpConflict
+			}
+		}
+		start = end
+	}
+	return nil
+}
+
+func nodeClientIpSnapshot(row model.NodeClientIp) clause.Expression {
+	return clientIpSnapshot(row.Id, row.Ips)
+}
+
+// ErrIneligibleNodeIPReport identifies work invalidated while in flight.
+var ErrIneligibleNodeIPReport = errors.New("node IP report is no longer eligible")
+
+// Keep the reporter stable through commit. The flat PostgreSQL merge calls
+// this after its IP writes. Attribution and node deletion lock the node first.
+func lockOnlineNodeIPReporter(tx *gorm.DB, reporter *model.Node) error {
+	var current model.Node
+	query := tx.Select("id", "guid", "scheme", "address", "port", "base_path").
+		Where("id = ? AND enable = ? AND status = ?", reporter.Id, true, "online")
+	if tx.Name() == database.DialectPostgres {
+		query = query.Clauses(clause.Locking{Strength: "SHARE"})
+	}
+	if err := query.Take(&current).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrIneligibleNodeIPReport
+		}
+		return err
+	}
+	if current.Guid != reporter.Guid || current.Scheme != reporter.Scheme || current.Address != reporter.Address ||
+		current.Port != reporter.Port || current.BasePath != reporter.BasePath {
+		return ErrIneligibleNodeIPReport
+	}
+	return nil
+}
+
+// RecordLocalClientIps stores the scanner's local observations under this panel's GUID.
 func (s *InboundService) RecordLocalClientIps(panelGuid string, observed map[string][]model.ClientIpEntry) error {
 	return upsertNodeClientIps(panelGuid, observed)
 }
@@ -127,6 +233,15 @@ func (s *InboundService) RecordLocalClientIps(panelGuid string, observed map[str
 // clones don't collapse into one attribution row; descendant subtrees keep their
 // distinct GUIDs. A nil node merges the report verbatim.
 func (s *InboundService) MergeClientIpsByGuid(node *model.Node, trees map[string]map[string][]model.ClientIpEntry) error {
+	return mergeClientIpsByGuid(database.GetDB(), node, trees, false)
+}
+
+// MergePolledClientIpsByGuid commits a node report only while its reporter is eligible.
+func (s *InboundService) MergePolledClientIpsByGuid(ctx context.Context, node *model.Node, trees map[string]map[string][]model.ClientIpEntry) error {
+	return mergeClientIpsByGuid(database.GetDB().WithContext(ctx), node, trees, true)
+}
+
+func mergeClientIpsByGuid(db *gorm.DB, node *model.Node, trees map[string]map[string][]model.ClientIpEntry, checkReporter bool) error {
 	if node != nil && node.Guid != "" {
 		if eff := effectiveNodeKey(node); eff != node.Guid {
 			if sub, ok := trees[node.Guid]; ok {
@@ -141,8 +256,23 @@ func (s *InboundService) MergeClientIpsByGuid(node *model.Node, trees map[string
 			}
 		}
 	}
+	if node != nil {
+		scoped, err := scopeNodeClientIps(db, node, trees)
+		if err != nil {
+			return err
+		}
+		trees = scoped
+	}
+	var reporter *model.Node
+	if checkReporter {
+		reporter = node
+	}
 	for guid, perEmail := range trees {
-		if err := upsertNodeClientIps(guid, perEmail); err != nil {
+		// Stored once per email: an oversized key would multiply into every row.
+		if len(guid) > maxPanelGuidLen {
+			continue
+		}
+		if err := mergeNodeClientIpAttribution(db, reporter, guid, perEmail); err != nil {
 			return err
 		}
 	}
@@ -172,6 +302,7 @@ func (s *InboundService) GetClientIpsByGuid() (map[string]map[string][]model.Cli
 		if len(fresh) == 0 {
 			continue
 		}
+		model.SortClientIpEntries(fresh)
 		if out[row.NodeGuid] == nil {
 			out[row.NodeGuid] = make(map[string][]model.ClientIpEntry)
 		}
@@ -317,7 +448,7 @@ func pruneStaleNodeClientIps(cutoff int64) error {
 		}
 		kept := mergeModelClientIpEntries(nil, entries, cutoff)
 		if len(kept) == 0 {
-			if err := db.Delete(&model.NodeClientIp{}, row.Id).Error; err != nil {
+			if err := db.Where(nodeClientIpSnapshot(row)).Delete(&model.NodeClientIp{}).Error; err != nil {
 				return err
 			}
 			continue
@@ -325,10 +456,74 @@ func pruneStaleNodeClientIps(cutoff int64) error {
 		if len(kept) == len(entries) {
 			continue
 		}
-		b, _ := json.Marshal(kept)
-		if err := db.Model(&model.NodeClientIp{}).Where("id = ?", row.Id).Update("ips", string(b)).Error; err != nil {
+		encoded, _ := model.MarshalClientIpEntries(kept)
+		if err := db.Model(&model.NodeClientIp{}).Where(nodeClientIpSnapshot(row)).Update("ips", encoded).Error; err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// maxReportedIpsPerClient bounds one (node, client) list; the newest entries are kept.
+const maxReportedIpsPerClient = 256
+
+// scopeNodeClientIps keeps only what a node may report: its own key and its sub-nodes'
+// origins (never this panel's or another node's), its own clients, and no future dates.
+func scopeNodeClientIps(db *gorm.DB, node *model.Node, trees map[string]map[string][]model.ClientIpEntry) (map[string]map[string][]model.ClientIpEntry, error) {
+	allowed := map[string]struct{}{effectiveNodeKey(node): {}}
+	var origins []string
+	if err := db.Model(&model.Inbound{}).Where("node_id = ? AND origin_node_guid <> ''", node.Id).
+		Distinct().Pluck("origin_node_guid", &origins).Error; err != nil {
+		return nil, err
+	}
+	for _, origin := range origins {
+		allowed[origin] = struct{}{}
+	}
+	var others []*model.Node
+	if err := db.Where("id <> ?", node.Id).Find(&others).Error; err != nil {
+		return nil, err
+	}
+	for _, other := range others {
+		delete(allowed, effectiveNodeKey(other))
+		delete(allowed, other.Guid)
+	}
+	if panelGuid, err := (&SettingService{}).GetPanelGuid(); err == nil {
+		delete(allowed, panelGuid)
+	}
+	var candidates []string
+	for guid, perEmail := range trees {
+		if _, ok := allowed[guid]; !ok {
+			continue
+		}
+		for email := range perEmail {
+			candidates = append(candidates, email)
+		}
+	}
+	attached, err := nodeAttachedEmailSubset(db, node.Id, candidates)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	scoped := make(map[string]map[string][]model.ClientIpEntry, len(trees))
+	for guid, perEmail := range trees {
+		if _, ok := allowed[guid]; !ok {
+			continue
+		}
+		kept := make(map[string][]model.ClientIpEntry, len(perEmail))
+		for email, entries := range perEmail {
+			if _, ok := attached[email]; !ok {
+				continue
+			}
+			clampClientIpEntries(entries, now)
+			if len(entries) > maxReportedIpsPerClient {
+				slices.SortFunc(entries, func(a, b model.ClientIpEntry) int { return cmp.Compare(b.Timestamp, a.Timestamp) })
+				entries = entries[:maxReportedIpsPerClient]
+			}
+			kept[email] = entries
+		}
+		if len(kept) > 0 {
+			scoped[guid] = kept
+		}
+	}
+	return scoped, nil
 }

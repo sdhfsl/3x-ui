@@ -3,11 +3,12 @@ package controller
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
-	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/gin-contrib/sessions"
@@ -15,8 +16,10 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
+	"github.com/mhsanaei/3x-ui/v3/internal/database/dbtest"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/crypto"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/middleware"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/session"
 )
 
@@ -31,10 +34,7 @@ func newAPIAuthTestEngine(t *testing.T) (*gin.Engine, *APIController) {
 	gin.SetMode(gin.TestMode)
 	dbDir := t.TempDir()
 	t.Setenv("XUI_DB_FOLDER", dbDir)
-	if err := database.InitDB(filepath.Join(dbDir, "x-ui.db")); err != nil {
-		t.Fatalf("InitDB: %v", err)
-	}
-	t.Cleanup(func() { _ = database.CloseDB() })
+	dbtest.InitDB(t, filepath.Join(dbDir, "x-ui.db"))
 	engine := gin.New()
 	store := cookie.NewStore([]byte("api-auth-test-secret"))
 	engine.Use(sessions.Sessions("3x-ui", store))
@@ -75,6 +75,8 @@ func newAPIAuthTestEngine(t *testing.T) (*gin.Engine, *APIController) {
 	api.POST("/inbounds/:id/resetTraffic", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"reached": true})
 	})
+	api.GET("/inbounds/summary", new(InboundController).getInboundSummaries)
+	api.POST("/server/dropDepletedSessions", new(ServerController).dropDepletedSessions)
 	api.POST("/clients/clientIpsByGuid", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"reached": true})
 	})
@@ -110,6 +112,206 @@ func TestCheckAPIAuth_BearerSuccess(t *testing.T) {
 	}
 }
 
+func TestPanelUpdateRequiresNodeAdminScope(t *testing.T) {
+	engine, _ := newAPIAuthTestEngine(t)
+
+	cases := []struct {
+		name     string
+		scope    string
+		wantCode int
+		wantBody string
+	}{
+		{"node sync denied", model.ApiScopeNodeSync, http.StatusForbidden, `{"msg":"this API token is not permitted to access this endpoint","success":false}`},
+		{"node admin allowed", model.ApiScopeNodeAdmin, http.StatusOK, `{"reached":true}`},
+		{"monitor denied", model.ApiScopeMonitor, http.StatusForbidden, `{"msg":"this API token is not permitted to access this endpoint","success":false}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plaintext := tc.name + "-token"
+			if err := database.GetDB().Create(&model.ApiToken{
+				Name:    tc.name,
+				Token:   crypto.HashTokenSHA256(plaintext),
+				Enabled: true,
+				Scope:   tc.scope,
+			}).Error; err != nil {
+				t.Fatalf("seed token: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, "/panel/api/server/updatePanel", nil)
+			req.Header.Set("Authorization", "Bearer "+plaintext)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+
+			if w.Code != tc.wantCode || w.Body.String() != tc.wantBody {
+				t.Fatalf("response = %d %s, want %d %s", w.Code, w.Body.String(), tc.wantCode, tc.wantBody)
+			}
+		})
+	}
+}
+
+func TestManagedOpenVPNConfigurationAndReconnectRequireAdmin(t *testing.T) {
+	engine, auth := newAPIAuthTestEngine(t)
+	api := engine.Group("/panel/api", auth.checkAPIAuth, auth.enforceTokenScope)
+	NewXraySettingController(api)
+	for _, scope := range []string{model.ApiScopeAdmin, model.ApiScopeMonitor, model.ApiScopeNodeSync, model.ApiScopeNodeAdmin, ""} {
+		if scope != "" {
+			if err := database.GetDB().Create(&model.ApiToken{
+				Name: scope, Token: crypto.HashTokenSHA256(scope), Enabled: true, Scope: scope,
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, endpoint := range []struct{ method, path string }{
+			{http.MethodPost, "/"},
+			{http.MethodPost, "/reconnectOpenVPN"},
+			{http.MethodGet, "/openvpnStatus"},
+			{http.MethodPost, "/openvpnPreflight"},
+		} {
+			path := endpoint.path
+			req := httptest.NewRequest(endpoint.method, "/panel/api/xray"+path, nil)
+			if scope != "" {
+				req.Header.Set("Authorization", "Bearer "+scope)
+			}
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			switch scope {
+			case model.ApiScopeAdmin:
+				if rec.Code != http.StatusOK {
+					t.Fatalf("admin request to %s: %d", path, rec.Code)
+				}
+			case "":
+				if rec.Code != http.StatusNotFound {
+					t.Fatalf("unauthenticated request to %s: %d", path, rec.Code)
+				}
+			default:
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("%s scope reached %s: %d", scope, path, rec.Code)
+				}
+			}
+		}
+	}
+}
+
+func TestOpenVPNPreflightRequiresCSRFAndRedactsInput(t *testing.T) {
+	t.Setenv("XUI_EXPERIMENTAL_OPENVPN", "")
+	engine, auth := newAPIAuthTestEngine(t)
+	api := engine.Group("/panel/api", auth.checkAPIAuth, auth.enforceTokenScope, middleware.CSRFMiddleware(getRemoteIp))
+	NewXraySettingController(api)
+	engine.GET("/test-csrf", func(c *gin.Context) {
+		token, err := session.EnsureCSRFToken(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.String(http.StatusOK, token)
+	})
+	login := httptest.NewRecorder()
+	engine.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/test-login", nil))
+	loginCookie := login.Result().Cookies()[0]
+	csrf := httptest.NewRecorder()
+	csrfReq := httptest.NewRequest(http.MethodGet, "/test-csrf", nil)
+	csrfReq.AddCookie(loginCookie)
+	engine.ServeHTTP(csrf, csrfReq)
+	if cookies := csrf.Result().Cookies(); len(cookies) > 0 {
+		loginCookie = cookies[0]
+	}
+	check := func(body string, withCSRF bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/panel/api/xray/openvpnPreflight", strings.NewReader(body))
+		req.AddCookie(loginCookie)
+		req.Header.Set("Content-Type", "application/json")
+		if withCSRF {
+			req.Header.Set("X-CSRF-Token", csrf.Body.String())
+		}
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		return rec
+	}
+	const draft = `{"profile":"verb 3\nup /SECRET\nSECRET_DIRECTIVE SECRET_ARG\n","username":"u","password":"SECRET_PASSWORD"}`
+	if got := check(draft, false).Code; got != http.StatusForbidden {
+		t.Fatalf("request without CSRF returned %d", got)
+	}
+	validRequest := check(draft, true)
+	if validRequest.Code != http.StatusOK || validRequest.Header().Get("Cache-Control") != "no-store" ||
+		!strings.Contains(validRequest.Body.String(), `"success":true`) ||
+		!strings.Contains(validRequest.Body.String(), "unsupported_directive") ||
+		!strings.Contains(validRequest.Body.String(), "ignored_directive") ||
+		strings.Contains(validRequest.Body.String(), "SECRET") {
+		t.Fatalf("unexpected preflight metadata or status %d", validRequest.Code)
+	}
+	for _, invalid := range []string{`{"profile":"` + "\xff" + `"}`, `{"profile":"` + strings.Repeat("x", 1<<20) + `"}`} {
+		if got := check(invalid, true).Body.String(); !strings.Contains(got, "invalid OpenVPN preflight request") {
+			t.Fatal("preflight accepted invalid encoding or oversized request")
+		}
+	}
+	t.Setenv("XUI_EXPERIMENTAL_OPENVPN", "0")
+	if got := check(draft, true).Body.String(); !strings.Contains(got, "managed OpenVPN is disabled") {
+		t.Fatal("preflight ignored the configured opt-out")
+	}
+}
+
+func TestDepletionCutoffTokenScopes(t *testing.T) {
+	engine, _ := newAPIAuthTestEngine(t)
+	for _, tc := range []struct {
+		scope string
+		code  int
+	}{
+		{model.ApiScopeNodeSync, http.StatusOK},
+		{model.ApiScopeAdmin, http.StatusOK},
+		{model.ApiScopeNodeAdmin, http.StatusOK},
+		{model.ApiScopeMonitor, http.StatusForbidden},
+	} {
+		t.Run(tc.scope, func(t *testing.T) {
+			token := "cutoff-" + tc.scope
+			if err := database.GetDB().Create(&model.ApiToken{
+				Name: token, Token: crypto.HashTokenSHA256(token), Scope: tc.scope, Enabled: true,
+			}).Error; err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/panel/api/server/dropDepletedSessions",
+				strings.NewReader(`{"guid":"different-receiver","emails":["depleted@example.test"]}`))
+			req.Header.Set("Authorization", "Bearer "+token)
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+			if w.Code != tc.code {
+				t.Fatalf("status %d, want %d: %s", w.Code, tc.code, w.Body)
+			}
+			if tc.code == http.StatusOK && !strings.Contains(w.Body.String(), "depletion cutoff receiver identity mismatch") {
+				t.Fatalf("expected receiver identity validation, got %s", w.Body)
+			}
+		})
+	}
+}
+
+func TestInboundSummaryTokenScopes(t *testing.T) {
+	engine, _ := newAPIAuthTestEngine(t)
+	for _, tc := range []struct {
+		scope string
+		code  int
+	}{
+		{model.ApiScopeNodeAdmin, http.StatusOK},
+		{model.ApiScopeNodeSync, http.StatusForbidden},
+	} {
+		t.Run(tc.scope, func(t *testing.T) {
+			token := "summary-" + tc.scope
+			if err := database.GetDB().Create(&model.ApiToken{
+				Name: tc.scope, Token: crypto.HashTokenSHA256(token), Scope: tc.scope, Enabled: true,
+			}).Error; err != nil {
+				t.Fatalf("seed token: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodGet, "/panel/api/inbounds/summary", nil)
+			req.Header.Set("Authorization", "Bearer "+token)
+			response := httptest.NewRecorder()
+			engine.ServeHTTP(response, req)
+			var body struct {
+				Success bool
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil ||
+				response.Code != tc.code || body.Success != (tc.code == http.StatusOK) {
+				t.Fatalf("response = %d %s (decode error %v), want status %d", response.Code, response.Body, err, tc.code)
+			}
+		})
+	}
+}
+
 // TestCheckAPIAuth_AcceptsVerifiedClientCert ensures verified mTLS authenticates
 // as node-sync rather than bypassing scope checks as admin.
 func TestCheckAPIAuth_AcceptsVerifiedClientCert(t *testing.T) {
@@ -138,38 +340,47 @@ func TestCheckAPIAuth_AcceptsVerifiedClientCert(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("updatePanel status = %d, want 403; body=%s", w.Code, w.Body.String())
 	}
-}
 
-func TestNodeSyncScopeAllowlistMatchesRemoteInventory(t *testing.T) {
-	expected := map[string]map[string]struct{}{
-		"/server/status":               {http.MethodGet: {}},
-		"/inbounds/list":               {http.MethodGet: {}},
-		"/inbounds/add":                {http.MethodPost: {}},
-		"/inbounds/del/:id":            {http.MethodPost: {}},
-		"/inbounds/update/:id":         {http.MethodPost: {}},
-		"/clients/add":                 {http.MethodPost: {}},
-		"/clients/del/:email":          {http.MethodPost: {}},
-		"/clients/:email/detach":       {http.MethodPost: {}},
-		"/clients/update/:email":       {http.MethodPost: {}},
-		"/server/restartXrayService":   {http.MethodPost: {}},
-		"/server/getWebCertFiles":      {http.MethodGet: {}},
-		"/server/descendants":          {http.MethodGet: {}},
-		"/clients/resetTraffic/:email": {http.MethodPost: {}},
-		"/inbounds/resetAllTraffics":   {http.MethodPost: {}},
-		"/inbounds/:id/resetTraffic":   {http.MethodPost: {}},
-		"/clients/onlinesByGuid":       {http.MethodPost: {}},
-		"/clients/onlines":             {http.MethodPost: {}},
-		"/clients/lastOnline":          {http.MethodPost: {}},
-		"/inbounds/pushClientTraffics": {http.MethodPost: {}},
-		"/server/clientIps":            {http.MethodGet: {}, http.MethodPost: {}},
-		"/clients/clientIpsByGuid":     {http.MethodPost: {}},
-		"/hosts/list":                  {http.MethodGet: {}},
+	for _, legacyScope := range []string{model.ApiScopeAdmin, model.ApiScopeMonitor, model.ApiScopeNodeSync} {
+		plaintext := "mtls-" + legacyScope + "-token"
+		if err := database.GetDB().Create(&model.ApiToken{
+			Name:    "mtls-" + legacyScope,
+			Token:   crypto.HashTokenSHA256(plaintext),
+			Enabled: true,
+			Scope:   legacyScope,
+		}).Error; err != nil {
+			t.Fatalf("seed %s token: %v", legacyScope, err)
+		}
+		legacy := httptest.NewRequest(http.MethodGet, "/panel/api/server/status", nil)
+		legacy.Header.Set("Authorization", "Bearer "+plaintext)
+		legacy.TLS = &tls.ConnectionState{
+			VerifiedChains: [][]*x509.Certificate{{&x509.Certificate{}}},
+		}
+		w = httptest.NewRecorder()
+		engine.ServeHTTP(w, legacy)
+		if w.Code != http.StatusOK || w.Body.String() != `{"api_authed":true,"scope":"node-sync"}` {
+			t.Fatalf("mTLS %s response = %d %s, want preserved node-sync scope", legacyScope, w.Code, w.Body.String())
+		}
 	}
-	if !reflect.DeepEqual(nodeSyncScopeAllow, expected) {
-		t.Fatalf("node-sync allowlist drift:\n got: %#v\nwant: %#v", nodeSyncScopeAllow, expected)
+
+	const plaintext = "mtls-node-admin-token"
+	if err := database.GetDB().Create(&model.ApiToken{
+		Name:    "mtls-node-admin",
+		Token:   crypto.HashTokenSHA256(plaintext),
+		Enabled: true,
+		Scope:   model.ApiScopeNodeAdmin,
+	}).Error; err != nil {
+		t.Fatalf("seed node-admin token: %v", err)
 	}
-	if _, ok := nodeSyncScopeAllow["/server/updatePanel"]; ok {
-		t.Fatal("node-sync must not include /server/updatePanel")
+	allowed := httptest.NewRequest(http.MethodPost, "/panel/api/server/updatePanel", nil)
+	allowed.Header.Set("Authorization", "Bearer "+plaintext)
+	allowed.TLS = &tls.ConnectionState{
+		VerifiedChains: [][]*x509.Certificate{{&x509.Certificate{}}},
+	}
+	w = httptest.NewRecorder()
+	engine.ServeHTTP(w, allowed)
+	if w.Code != http.StatusOK || w.Body.String() != `{"reached":true}` {
+		t.Fatalf("mTLS node-admin response = %d %s, want 200 update launch", w.Code, w.Body.String())
 	}
 }
 
@@ -184,6 +395,7 @@ func TestNodeSyncScopeUsesFullPathPatterns(t *testing.T) {
 		{"detach email parameter", http.MethodPost, "/panel/api/clients/alice@example.com/detach", http.StatusOK},
 		{"reset inbound id parameter", http.MethodPost, "/panel/api/inbounds/42/resetTraffic", http.StatusOK},
 		{"client IP by guid endpoint", http.MethodPost, "/panel/api/clients/clientIpsByGuid", http.StatusOK},
+		{"inbound summary forbidden", http.MethodGet, "/panel/api/inbounds/summary", http.StatusForbidden},
 		{"update panel forbidden", http.MethodPost, "/panel/api/server/updatePanel", http.StatusForbidden},
 	}
 	for _, tc := range cases {

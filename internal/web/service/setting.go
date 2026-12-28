@@ -1,10 +1,13 @@
 package service
 
 import (
+	"context"
+	"crypto/tls"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -21,12 +24,14 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/database"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
+	"github.com/mhsanaei/3x-ui/v3/internal/pgmaintenance"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/common"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/netproxy"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/random"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/reflect_util"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/totp"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/entity"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/runtime"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray/dnsconf"
 )
@@ -35,13 +40,16 @@ import (
 var xrayTemplateConfig string
 
 const (
-	DefaultSubClashUserAgentRegex     = `(?i)(clash|mihomo)`
+	DefaultSubClashUserAgentRegex     = `(?i)(clash|mihomo|rabbit-hole)`
+	DefaultExternalSubUserAgent       = "v2rayNG/1.8.5"
 	DefaultSubJsonUserAgentRegex      = ``
 	DefaultRemarkTemplate             = "{{INBOUND}}-{{EMAIL}}|📊{{TRAFFIC_LEFT}}|⏳{{DAYS_LEFT}}D"
 	DefaultSubExpiredTemplate         = "⛔ {{EMAIL}} | Expired: {{EXPIRE_DATE}}"
 	DefaultSubTrafficDepletedTemplate = "🚫 {{EMAIL}} | Traffic Depleted | {{TRAFFIC_USED}}/{{TRAFFIC_TOTAL}}"
 	DefaultTrustedProxyCIDRs          = "127.0.0.1/32,::1/128"
 	maxRegexLength                    = 2048
+	subPageEnableKey                  = "subPageEnable"
+	subJsonDomainStrategyKey          = "subJsonDomainStrategy"
 )
 
 // Built-in profile links expose the subscription URL and require an explicit opt-in.
@@ -52,15 +60,17 @@ const (
 )
 
 var defaultValueMap = map[string]string{
-	"xrayTemplateConfig": xrayTemplateConfig,
-	"webListen":          "",
-	"webDomain":          "",
-	"webPort":            "2053",
-	"webCertFile":        "",
-	"webKeyFile":         "",
-	"secret":             random.Seq(32),
-	"panelGuid":          uuid.NewString(),
-	"apiToken":           "",
+	"networkTrafficMode":      "legacy",
+	"networkTrafficInterface": "",
+	"xrayTemplateConfig":      xrayTemplateConfig,
+	"webListen":               "",
+	"webDomain":               "",
+	"webPort":                 "2053",
+	"webCertFile":             "",
+	"webKeyFile":              "",
+	"secret":                  random.Seq(32),
+	"panelGuid":               uuid.NewString(),
+	"apiToken":                "",
 	// Node mTLS material (opt-in). All default empty: the CA + master client
 	// cert are minted lazily on first use, and the node-side trust CA is pasted
 	// in by the operator. Kept out of entity.AllSetting so private keys never
@@ -73,8 +83,13 @@ var defaultValueMap = map[string]string{
 	"nodeMtlsClientCAPem":         "",
 	"webBasePath":                 normalizeBasePath(getEnv("XUI_INIT_WEB_BASE_PATH", "/")),
 	"sessionMaxAge":               "360",
+	"publicIpRefreshMinutes":      "5",
+	"publicIpv6Detect":            "true",
+	"publicIpv4Override":          "",
+	"publicIpv6Override":          "",
 	"trustedProxyCIDRs":           DefaultTrustedProxyCIDRs,
 	"realityScanCandidates":       DefaultRealityScanCandidatesCSV,
+	"realityWatch":                "{}",
 	"ipLimitAllowlist":            "",
 	"pageSize":                    "25",
 	"expireDiff":                  "0",
@@ -82,6 +97,11 @@ var defaultValueMap = map[string]string{
 	"remarkTemplate":              DefaultRemarkTemplate,
 	"subShowIdentityOnAllLinks":   "false",
 	"subInfoNodeEnable":           "false",
+	"subHwidRejectWithConfig":     "false",
+	"subHwidManualImportOnPage":   "false",
+	"mcpEnable":                   "false",
+	"subHostSortMode":             "inbound-first",
+	"inboundListOrder":            "id",
 	"subCalendarExpireInclusive":  "false",
 	"subExpiredTemplate":          DefaultSubExpiredTemplate,
 	"subTrafficDepletedTemplate":  DefaultSubTrafficDepletedTemplate,
@@ -96,6 +116,16 @@ var defaultValueMap = map[string]string{
 	"tgCpu":                       "80",
 	"tgMemory":                    "80",
 	"tgLang":                      "en-US",
+	"wechatEnable":                "false",
+	"wechatMode":                  "wecom",
+	"wechatWebhookURL":            "",
+	"wechatToken":                 "",
+	"wechatLang":                  "en-US",
+	"wechatReportEnable":          "false",
+	"wechatRunTime":               "@daily",
+	"wechatEnabledEvents":         "login.attempt,cpu.high",
+	"wechatCpu":                   "80",
+	"wechatMemory":                "80",
 	"twoFactorEnable":             "false",
 	"twoFactorToken":              "",
 	"happLinkEnable":              "false",
@@ -137,26 +167,64 @@ var defaultValueMap = map[string]string{
 	"subHappAutoConnectType":      "lowestdelay",
 	"subHappPerAppMode":           "off",
 	"subHappPerAppList":           "",
+	"subHappLocalProxyAuth":       "auto",
 	"subIncyEnableRouting":        "false",
 	"subIncyRoutingRules":         "",
+	"subIncyAppAutoDetect":        "false",
+	"subIncyProfileDescription":   "",
+	"subIncySortOrder":            "",
+	"subIncySupportEmail":         "",
+	"subIncyAnnounceUrl":          "",
+	"subIncyPremiumUrl":           "",
+	"subIncyBannerText":           "",
+	"subIncyBannerButtonText":     "",
+	"subIncyBannerButtonUrl":      "",
+	"subIncyBannerBgColor":        "",
+	"subIncyBannerButtonColor":    "",
+	"subIncyHideUrl":              "",
+	"subIncyHideCheck":            "",
+	"subIncyNoLimitEnabled":       "",
+	"subIncyPerAppEnable":         "",
+	"subIncyPerAppMode":           "",
+	"subIncyPerAppList":           "",
+	"subIncyFragmentationEnable":  "",
+	"subIncyFragmentLength":       "",
+	"subIncyFragmentInterval":     "",
+	"subIncyFragmentPackets":      "",
+	"subIncyNoisesEnable":         "",
+	"subIncyNoisesType":           "",
+	"subIncyNoisesPacket":         "",
+	"subIncyNoisesDelay":          "",
+	"subIncyResolveEnable":        "",
+	"subIncyResolveDnsDomain":     "",
+	"subIncyResolveDnsIp":         "",
 	"subListen":                   "",
 	"subPort":                     "2096",
 	"subPath":                     "/sub/",
 	"subDomain":                   "",
 	"subCertFile":                 "",
 	"subKeyFile":                  "",
+	"externalSubUserAgent":        DefaultExternalSubUserAgent,
 	"subUpdates":                  "12",
+	"subRateLimitEnable":          "false",
+	"subRateLimit":                "60",
+	"subLeakAlertEnable":          "false",
+	"subLeakAlertMaxIPs":          "5",
+	"subLeakAlertWindowHours":     "24",
 	"subEncrypt":                  "true",
 	"subURI":                      "",
 	"subJsonPath":                 "/json/",
 	"subJsonURI":                  "",
 	"subClashEnable":              "false",
+	subPageEnableKey:              "true",
 	"subClashPath":                "/clash/",
 	"subClashURI":                 "",
 	"subClashEnableRouting":       "false",
 	"subClashRules":               "",
+	"subClashRemoteDNS":           "false",
 	"subJsonMux":                  "",
 	"subJsonRules":                "",
+	subJsonDomainStrategyKey:      "AsIs",
 	"subJsonRoutingRules":         "",
 	"subJsonDns":                  "",
 	"subJsonFinalMask":            "",
@@ -169,10 +237,21 @@ var defaultValueMap = map[string]string{
 	"pia":                         "",
 	"externalTrafficInformEnable": "false",
 	"externalTrafficInformURI":    "",
-	"restartXrayOnClientDisable":  "true",
-	"xrayOutboundTestUrl":         "https://www.google.com/generate_204",
-	"panelOutbound":               "",
-	"devChannelEnable":            "false",
+
+	externalTrafficInformIntervalKey: "5",
+
+	"restartXrayOnClientDisable": "true",
+
+	pgmaintenance.EnabledSettingKey: "false",
+	pgmaintenance.TimeSettingKey:    pgmaintenance.DefaultTime,
+
+	restartOnDepletedKey:    "",
+	nodeFetchTimeoutKey:     "4",
+	sharedRoutingSettingKey: "[]",
+
+	"xrayOutboundTestUrl": "https://www.google.com/generate_204",
+	"panelOutbound":       "",
+	"devChannelEnable":    "false",
 
 	// LDAP defaults
 	"ldapEnable":             "false",
@@ -205,6 +284,11 @@ var defaultValueMap = map[string]string{
 
 	// Consecutive failed observatory probes before an outbound.down event fires
 	"outboundDownThreshold": "3",
+
+	"nodeDownThreshold": "1",
+
+	"clientTrafficAlertMB":      "5000",
+	"clientTrafficAlertMinutes": "30",
 
 	// Email (SMTP) notifications
 	"smtpEnable":         "false",
@@ -257,7 +341,8 @@ func (s *SettingService) GetAllSetting() (*entity.AllSetting, error) {
 		var found bool
 		var field reflect.StructField
 		for _, f := range fields {
-			if f.Tag.Get("json") == key {
+			name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+			if name == key {
 				field = f
 				found = true
 				break
@@ -281,6 +366,19 @@ func (s *SettingService) GetAllSetting() (*entity.AllSetting, error) {
 			fieldV.SetString(value)
 		case bool:
 			fieldV.SetBool(effectiveSettingValue(key, value) == "true")
+		case *bool:
+			if value != "" {
+				flag, err := strconv.ParseBool(value)
+				if err != nil {
+					return err
+				}
+				fieldV.Set(reflect.ValueOf(&flag))
+			}
+		case *string:
+			if value != "" {
+				text := value
+				fieldV.Set(reflect.ValueOf(&text))
+			}
 		default:
 			return common.NewErrorf("unknown field %v type %v", key, t)
 		}
@@ -311,6 +409,19 @@ func (s *SettingService) GetAllSetting() (*entity.AllSetting, error) {
 		allSetting.SubProfileMode = ""
 	}
 	allSetting.SubProfileMode = effectiveSubProfileMode(allSetting.SubProfileMode, allSetting.SubProfileUrl)
+	if allSetting.RestartOnClientDepleted == nil {
+		allSetting.RestartOnClientDepleted = new(allSetting.RestartXrayOnClientDisable)
+	}
+	if allSetting.SubPageEnable == nil {
+		allSetting.SubPageEnable = new(true)
+	}
+	if allSetting.PostgresAutoMaintenanceEnabled == nil {
+		allSetting.PostgresAutoMaintenanceEnabled = new(false)
+	}
+	if allSetting.PostgresAutoMaintenanceTime == nil {
+		defaultTime := pgmaintenance.DefaultTime
+		allSetting.PostgresAutoMaintenanceTime = &defaultTime
+	}
 	return allSetting, nil
 }
 
@@ -320,6 +431,10 @@ func (s *SettingService) GetAllSettingView() (*entity.AllSettingView, error) {
 		return nil, err
 	}
 	view := &entity.AllSettingView{AllSetting: *allSetting}
+	view.PostgresAutoMaintenanceStatus = pgmaintenance.PanelStatus(
+		allSetting.PostgresAutoMaintenanceEnabled != nil && *allSetting.PostgresAutoMaintenanceEnabled,
+		database.IsPostgres(), config.GetDBDSN(),
+	)
 	view.HasTgBotToken = secretConfigured(allSetting.TgBotToken)
 	view.HasTwoFactorToken = secretConfigured(allSetting.TwoFactorToken)
 	view.HasLdapPassword = secretConfigured(allSetting.LdapPassword)
@@ -327,6 +442,8 @@ func (s *SettingService) GetAllSettingView() (*entity.AllSettingView, error) {
 	view.HasNordSecret = secretConfigured(mustString(s.GetNord()))
 	view.HasSmtpPassword = secretConfigured(allSetting.SmtpPassword)
 	view.HasDiscordBotToken = secretConfigured(allSetting.DiscordBotToken)
+	view.HasWechatWebhookURL = secretConfigured(allSetting.WechatWebhookURL)
+	view.HasWechatToken = secretConfigured(allSetting.WechatToken)
 	var apiTokenCount int64
 	if err := database.GetDB().Model(model.ApiToken{}).Where("enabled = ?", true).Count(&apiTokenCount).Error; err == nil {
 		view.HasApiToken = apiTokenCount > 0
@@ -336,6 +453,8 @@ func (s *SettingService) GetAllSettingView() (*entity.AllSettingView, error) {
 	view.LdapPassword = ""
 	view.SmtpPassword = ""
 	view.DiscordBotToken = ""
+	view.WechatWebhookURL = ""
+	view.WechatToken = ""
 	return view, nil
 }
 
@@ -361,7 +480,7 @@ func getEnv(key, fallback string) string {
 
 func (s *SettingService) ResetSettings() error {
 	db := database.GetDB()
-	return db.Transaction(func(tx *gorm.DB) error {
+	if err := db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("1 = 1").Delete(model.Setting{}).Error; err != nil {
 			return err
 		}
@@ -371,7 +490,11 @@ func (s *SettingService) ResetSettings() error {
 			{Key: "subClashPath", Value: "/" + random.NumLower(16) + "/"},
 		}
 		return tx.Create(&paths).Error
-	})
+	}); err != nil {
+		return err
+	}
+	InvalidateSettingsCache()
+	return nil
 }
 
 func (s *SettingService) getSetting(key string) (*model.Setting, error) {
@@ -385,33 +508,147 @@ func (s *SettingService) getSetting(key string) (*model.Setting, error) {
 }
 
 func (s *SettingService) saveSetting(key string, value string) error {
-	setting, err := s.getSetting(key)
-	db := database.GetDB()
+	return saveSettingOn(database.GetDB(), key, value)
+}
+
+// DisablePostgresAutoMaintenanceOn forces the activation switch off after a restore or migration.
+func DisablePostgresAutoMaintenanceOn(db *gorm.DB) error {
+	return saveSettingOn(db, pgmaintenance.EnabledSettingKey, "false")
+}
+
+// SetPostgresAutoMaintenanceEnabled updates only the maintenance enable switch,
+// preserving the configured schedule and all unrelated settings.
+func (s *SettingService) SetPostgresAutoMaintenanceEnabled(enabled bool) error {
+	return s.saveSetting(pgmaintenance.EnabledSettingKey, strconv.FormatBool(enabled))
+}
+
+// EnableVerifiedPostgresAutoMaintenance checks the switch before changing the single setting.
+func (s *SettingService) EnableVerifiedPostgresAutoMaintenance(ctx context.Context, expected *bool) error {
+	db := database.GetDB().WithContext(ctx)
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SET LOCAL lock_timeout = '1s'").Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("LOCK TABLE public.settings IN SHARE ROW EXCLUSIVE MODE").Error; err != nil {
+			return err
+		}
+		const key = pgmaintenance.EnabledSettingKey
+		var rows []model.Setting
+		if err := tx.Table("public.settings").Where("key = ?", key).Limit(2).Find(&rows).Error; err != nil {
+			return err
+		}
+		if len(rows) > 1 {
+			return errors.New("duplicate PostgreSQL maintenance settings")
+		}
+		enabled := len(rows) == 1 && rows[0].Value == "true"
+		if expected != nil && enabled != *expected {
+			return errors.New("PostgreSQL maintenance setting changed during setup")
+		}
+		if enabled {
+			return nil
+		}
+		if len(rows) == 0 {
+			return tx.Table("public.settings").Create(&model.Setting{Key: key, Value: "true"}).Error
+		}
+		return tx.Table("public.settings").Where("id = ?", rows[0].Id).UpdateColumn("value", "true").Error
+	})
+	if err == nil {
+		InvalidateSettingKey(pgmaintenance.EnabledSettingKey)
+	}
+	return err
+}
+
+func saveSettingOn(db *gorm.DB, key string, value string) error {
+	var setting model.Setting
+	err := db.Where("key = ?", key).First(&setting).Error
 	if database.IsNotFound(err) {
-		return db.Create(&model.Setting{
+		if err := db.Create(&model.Setting{
 			Key:   key,
 			Value: value,
-		}).Error
+		}).Error; err != nil {
+			return err
+		}
+		InvalidateSettingKey(key)
+		noteXraySettingChange(key)
+		return nil
 	} else if err != nil {
 		return err
 	}
+	changed := setting.Value != value
 	setting.Key = key
 	setting.Value = value
-	return db.Save(setting).Error
+	if err := db.Save(&setting).Error; err != nil {
+		return err
+	}
+	InvalidateSettingKey(key)
+	if changed {
+		noteXraySettingChange(key)
+	}
+	return nil
+}
+
+func noteXraySettingChange(key string) {
+	if key == "xrayTemplateConfig" || key == "panelOutbound" || key == "warp" {
+		xrayState.noteConfigChange()
+	}
 }
 
 func (s *SettingService) getString(key string) (string, error) {
-	setting, err := s.getSetting(key)
-	if database.IsNotFound(err) {
-		value, ok := defaultValueMap[key]
-		if !ok {
-			return "", common.NewErrorf("key <%v> not in defaultValueMap", key)
-		}
-		return value, nil
-	} else if err != nil {
+	return getStringSetting(database.GetDB(), key)
+}
+
+func getStringSetting(db *gorm.DB, key string) (string, error) {
+	val, found, err := settingsCache.get(db, key)
+	if err != nil {
 		return "", err
 	}
-	return setting.Value, nil
+	if !found {
+		return defaultStringSetting(key)
+	}
+	return val, nil
+}
+
+func defaultStringSetting(key string) (string, error) {
+	value, ok := defaultValueMap[key]
+	if !ok {
+		return "", common.NewErrorf("key <%v> not in defaultValueMap", key)
+	}
+	return value, nil
+}
+
+// getStringWithContext reads one setting on a request-local DB handle so a canceled
+// request cannot stay blocked on connection acquisition or a slow settings query.
+func (s *SettingService) getStringWithContext(ctx context.Context, key string) (string, error) {
+	if ctx == nil {
+		return s.getString(key)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	db := database.GetDB()
+	if db == nil {
+		return "", gorm.ErrInvalidDB
+	}
+	var row model.Setting
+	err := db.WithContext(ctx).Where("key = ?", key).First(&row).Error
+	if err == nil {
+		return row.Value, nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+	if database.IsNotFound(err) {
+		return defaultStringSetting(key)
+	}
+	return "", err
+}
+
+func (s *SettingService) getBoolWithContext(ctx context.Context, key string) (bool, error) {
+	value, err := s.getStringWithContext(ctx, key)
+	if err != nil {
+		return false, err
+	}
+	return strconv.ParseBool(effectiveSettingValue(key, value))
 }
 
 func (s *SettingService) setString(key string, value string) error {
@@ -494,6 +731,12 @@ func (s *SettingService) GetListen() (string, error) {
 }
 
 func (s *SettingService) SetListen(ip string) error {
+	if err := checkListenAddressLocal(webListenerName, ip); err != nil {
+		return err
+	}
+	if err := s.checkListenerSetting("webListen", ip); err != nil {
+		return err
+	}
 	return s.setString("webListen", ip)
 }
 
@@ -527,51 +770,53 @@ func (s *SettingService) SetPanelOutbound(tag string) error {
 	return s.setString("panelOutbound", tag)
 }
 
-// PanelEgressProxyURL resolves the loopback SOCKS bridge that the generated
-// config exposes when a panel outbound is configured (see injectPanelEgress).
-// It returns "" — meaning a direct connection — when the feature is off or
-// the bridge is not present in the running core yet.
-func (s *SettingService) PanelEgressProxyURL() string {
+// PanelEgressProxyURL resolves the panel's loopback SOCKS bridge (see injectPanelEgress). "" means a
+// direct connection: no pin, or no bridge yet. A pin to a disabled outbound is an error instead.
+func (s *SettingService) PanelEgressProxyURL() (string, error) {
 	tag, err := s.GetPanelOutbound()
-	if err != nil || tag == "" {
-		return ""
+	if err != nil {
+		return "", fmt.Errorf("cannot tell whether the panel is pinned to an outbound: %w", err)
 	}
-	proc := XrayProcess()
-	if proc == nil || !proc.IsRunning() {
-		logger.Warning("panel outbound [", tag, "] is set but Xray is not running, using a direct connection")
-		return ""
+	if tag == "" {
+		return "", nil
 	}
-	cfg := proc.GetConfig()
-	if cfg == nil {
-		return ""
-	}
-	for i := range cfg.InboundConfigs {
-		if cfg.InboundConfigs[i].Tag == PanelEgressInboundTag {
-			return fmt.Sprintf("socks5://127.0.0.1:%d", cfg.InboundConfigs[i].Port)
-		}
-	}
-	logger.Warning("panel outbound [", tag, "] is set but the egress bridge is not in the running config, using a direct connection")
-	return ""
+	return egressBridgeURL("panel outbound", PanelEgressInboundTag, tag)
 }
 
-func (s *SettingService) NodeEgressProxyURL(nodeID int) string {
-	tag := NodeEgressInboundTag(nodeID)
+// NodeEgressProxyURL is PanelEgressProxyURL for the outbound a node is pinned to.
+func (s *SettingService) NodeEgressProxyURL(nodeID int, outboundTag string) (string, error) {
+	return egressBridgeURL("node outbound", NodeEgressInboundTag(nodeID), outboundTag)
+}
+
+func egressBridgeURL(kind, bridge, tag string) (string, error) {
+	if err := refuseLostEgress(tag); err != nil {
+		return "", err
+	}
 	proc := XrayProcess()
 	if proc == nil || !proc.IsRunning() {
-		logger.Warning("node outbound [", tag, "] is set but Xray is not running, using a direct connection")
-		return ""
+		logger.Warning(kind, " [", tag, "] is set but Xray is not running, using a direct connection")
+		return "", nil
 	}
 	cfg := proc.GetConfig()
 	if cfg == nil {
-		return ""
+		return "", nil
 	}
 	for i := range cfg.InboundConfigs {
-		if cfg.InboundConfigs[i].Tag == tag {
-			return fmt.Sprintf("socks5://127.0.0.1:%d", cfg.InboundConfigs[i].Port)
+		if cfg.InboundConfigs[i].Tag == bridge {
+			return fmt.Sprintf("socks5://127.0.0.1:%d", cfg.InboundConfigs[i].Port), nil
 		}
 	}
-	logger.Warning("node outbound [", tag, "] is set but the egress bridge is not in the running config, using a direct connection")
-	return ""
+	logger.Warning(kind, " [", tag, "] is set but the egress bridge is not in the running config, using a direct connection")
+	return "", nil
+}
+
+type refusedTransport struct{ err error }
+
+func (r refusedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	return nil, r.err
 }
 
 // NewProxiedHTTPClient returns an HTTP client that routes the panel's own
@@ -579,7 +824,11 @@ func (s *SettingService) NodeEgressProxyURL(nodeID int) string {
 // SOCKS bridge in the running Xray). When the feature is off or the bridge
 // is unavailable it falls back to a direct client.
 func (s *SettingService) NewProxiedHTTPClient(timeout time.Duration) *http.Client {
-	proxyUrl := s.PanelEgressProxyURL()
+	proxyUrl, err := s.PanelEgressProxyURL()
+	if err != nil {
+		// The pinned outbound is disabled: fail every request rather than dial directly.
+		return &http.Client{Timeout: timeout, Transport: refusedTransport{err}}
+	}
 	client, err := netproxy.NewHTTPClient(proxyUrl, timeout)
 	if err != nil {
 		logger.Warningf("Invalid panel egress proxy %q, using direct connection: %v", proxyUrl, err)
@@ -656,6 +905,23 @@ func (s *SettingService) SetTwoFactorToken(value string) error {
 	return s.setString("twoFactorToken", value)
 }
 
+// ResetTwoFactorOnCredentialUpdate applies the existing credential-change
+// 2FA policy within the same transaction as the authenticated user update.
+func (s *SettingService) ResetTwoFactorOnCredentialUpdate(tx *gorm.DB) error {
+	raw, err := getStringSetting(tx, "twoFactorEnable")
+	if err != nil {
+		return err
+	}
+	enabled, err := strconv.ParseBool(effectiveSettingValue("twoFactorEnable", raw))
+	if err != nil || !enabled {
+		return err
+	}
+	if err := saveSettingOn(tx, "twoFactorEnable", "false"); err != nil {
+		return err
+	}
+	return saveSettingOn(tx, "twoFactorToken", "")
+}
+
 func (s *SettingService) VerifyTwoFactorCode(code string) error {
 	enabled, err := s.GetTwoFactorEnable()
 	if err != nil {
@@ -678,7 +944,23 @@ func (s *SettingService) GetPort() (int, error) {
 	return s.getInt("webPort")
 }
 
+// GetListenPort returns the port the panel actually listens on: a valid
+// XUI_PORT overrides the stored webPort.
+func (s *SettingService) GetListenPort() (int, error) {
+	if port, configured, err := config.GetPortOverride(); configured && err == nil {
+		return port, nil
+	}
+	return s.GetPort()
+}
+
 func (s *SettingService) SetPort(port int) error {
+	// The settings page enforces this range; the CLI reaches here without it.
+	if port < 1 || port > math.MaxUint16 {
+		return common.NewErrorf("web port %d is not a valid port: use 1-65535", port)
+	}
+	if err := s.checkListenerSetting("webPort", strconv.Itoa(port)); err != nil {
+		return err
+	}
 	return s.setInt("webPort", port)
 }
 
@@ -688,6 +970,18 @@ func (s *SettingService) SetCertFile(webCertFile string) error {
 
 func (s *SettingService) GetCertFile() (string, error) {
 	return s.getString("webCertFile")
+}
+
+// DirectHTTPSConfigured reports whether the next panel start serves TLS itself:
+// the stored certificate and key must both be set and load as a pair.
+func (s *SettingService) DirectHTTPSConfigured() bool {
+	certFile, certErr := s.GetCertFile()
+	keyFile, keyErr := s.GetKeyFile()
+	if certErr != nil || keyErr != nil || certFile == "" || keyFile == "" {
+		return false
+	}
+	_, err := tls.LoadX509KeyPair(certFile, keyFile)
+	return err == nil
 }
 
 func (s *SettingService) SetKeyFile(webKeyFile string) error {
@@ -706,6 +1000,22 @@ func (s *SettingService) GetTrafficDiff() (int, error) {
 	return s.getInt("trafficDiff")
 }
 
+func (s *SettingService) GetPublicIpRefreshMinutes() (int, error) {
+	return s.getInt("publicIpRefreshMinutes")
+}
+
+func (s *SettingService) GetPublicIpv6Detect() (bool, error) {
+	return s.getBool("publicIpv6Detect")
+}
+
+func (s *SettingService) GetPublicIpv4Override() (string, error) {
+	return s.getString("publicIpv4Override")
+}
+
+func (s *SettingService) GetPublicIpv6Override() (string, error) {
+	return s.getString("publicIpv6Override")
+}
+
 func (s *SettingService) GetSessionMaxAge() (int, error) {
 	return s.getInt("sessionMaxAge")
 }
@@ -718,6 +1028,10 @@ func (s *SettingService) GetIpLimitAllowlist() (string, error) {
 
 func (s *SettingService) GetTrustedProxyCIDRs() (string, error) {
 	return s.getString("trustedProxyCIDRs")
+}
+
+func (s *SettingService) GetTrustedProxyCIDRsWithContext(ctx context.Context) (string, error) {
+	return s.getStringWithContext(ctx, "trustedProxyCIDRs")
 }
 
 func (s *SettingService) GetRealityScanCandidates() (string, error) {
@@ -734,6 +1048,37 @@ func (s *SettingService) GetSubShowIdentityOnAllLinks() (bool, error) {
 
 func (s *SettingService) GetSubInfoNodeEnable() (bool, error) {
 	return s.getBool("subInfoNodeEnable")
+}
+
+func (s *SettingService) GetSubHwidRejectWithConfig() (bool, error) {
+	return s.getBool("subHwidRejectWithConfig")
+}
+
+func (s *SettingService) GetSubHwidManualImportOnPage() (bool, error) {
+	return s.getBool("subHwidManualImportOnPage")
+}
+
+func (s *SettingService) GetMcpEnable() (bool, error) {
+	return s.getBool("mcpEnable")
+}
+
+func (s *SettingService) GetSubHostSortMode() (string, error) {
+	return s.getString("subHostSortMode")
+}
+
+// GetInboundListOrder reads the panel's default inbound order, falling back
+// to id for unknown values so a stale setting cannot break the list.
+func (s *SettingService) GetInboundListOrder() (string, error) {
+	mode, err := s.getString("inboundListOrder")
+	if err != nil {
+		return "id", err
+	}
+	switch mode {
+	case "id", "remark", "port", "protocol", "subSortIndex":
+		return mode, nil
+	default:
+		return "id", nil
+	}
 }
 
 func (s *SettingService) GetSubCalendarExpireInclusive() (bool, error) {
@@ -762,22 +1107,70 @@ func (s *SettingService) GetSecret() ([]byte, error) {
 	return []byte(secret), err
 }
 
+func init() {
+	runtime.SetMasterGuidProvider(func() string {
+		guid, err := (&SettingService{}).GetPanelGuid()
+		if err != nil {
+			return ""
+		}
+		return guid
+	})
+}
+
 // GetPanelGuid returns this panel's stable self-identifier, persisting a
 // freshly generated UUID on first read. It is the globally stable node
 // identity used to attribute online clients and inbounds to the physical
 // node that hosts them across a chain of nodes (#4983), where per-panel
 // autoincrement node ids are meaningless one hop away.
 func (s *SettingService) GetPanelGuid() (string, error) {
-	guid, err := s.getString("panelGuid")
+	db := database.GetDB()
+	val, found, err := settingsCache.get(db, "panelGuid")
 	if err != nil {
 		return "", err
 	}
-	if guid == defaultValueMap["panelGuid"] {
-		if saveErr := s.saveSetting("panelGuid", guid); saveErr != nil {
-			logger.Warning("save panelGuid failed:", saveErr)
-		}
+	if found && strings.TrimSpace(val) != "" {
+		return strings.TrimSpace(val), nil
+	}
+	guid := defaultValueMap["panelGuid"]
+	if guid == "" {
+		guid = uuid.NewString()
+	}
+	if saveErr := s.saveSetting("panelGuid", guid); saveErr != nil {
+		logger.Warning("save panelGuid failed:", saveErr)
 	}
 	return guid, nil
+}
+
+// GetPanelGuidInTx reads or initializes panelGuid inside tx without caching
+// uncommitted state so a rolled-back transaction never poisons settingsCache.
+func (s *SettingService) GetPanelGuidInTx(tx *gorm.DB) (string, error) {
+	if db := database.GetDB(); db != nil {
+		if entry, _, ok := settingsCache.lookup(db, "panelGuid", time.Now()); ok && entry.found && strings.TrimSpace(entry.value) != "" {
+			return strings.TrimSpace(entry.value), nil
+		}
+	}
+	var setting model.Setting
+	err := tx.Select("id", "value").Where("key = ?", "panelGuid").Take(&setting).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", err
+	}
+	if val := strings.TrimSpace(setting.Value); val != "" {
+		return val, nil
+	}
+	val := defaultValueMap["panelGuid"]
+	if val == "" {
+		val = uuid.NewString()
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		if err := tx.Create(&model.Setting{Key: "panelGuid", Value: val}).Error; err != nil {
+			return "", err
+		}
+	} else {
+		if err := tx.Model(&model.Setting{}).Where("id = ?", setting.Id).Update("value", val).Error; err != nil {
+			return "", err
+		}
+	}
+	return val, nil
 }
 
 func (s *SettingService) SetBasePath(basePath string) error {
@@ -803,6 +1196,10 @@ func (s *SettingService) GetTimeLocation() (*time.Location, error) {
 	if err != nil {
 		return nil, err
 	}
+	return loadSettingTimeLocation(l), nil
+}
+
+func loadSettingTimeLocation(l string) *time.Location {
 	location, err := time.LoadLocation(l)
 	if err != nil {
 		defaultLocation := defaultValueMap["timeLocation"]
@@ -810,15 +1207,18 @@ func (s *SettingService) GetTimeLocation() (*time.Location, error) {
 		location, err = time.LoadLocation(defaultLocation)
 		if err != nil {
 			logger.Errorf("failed to load default location, using UTC: %v", err)
-			return time.UTC, nil
+			return time.UTC
 		}
-		return location, nil
 	}
-	return location, nil
+	return location
 }
 
 func (s *SettingService) GetSubEnable() (bool, error) {
 	return s.getBool("subEnable")
+}
+
+func (s *SettingService) GetSubEnableWithContext(ctx context.Context) (bool, error) {
+	return s.getBoolWithContext(ctx, "subEnable")
 }
 
 func (s *SettingService) GetHappLinkEnable() (bool, error) {
@@ -999,12 +1399,128 @@ func (s *SettingService) GetSubHappPerAppList() (string, error) {
 	return s.getString("subHappPerAppList")
 }
 
+func (s *SettingService) GetSubHappLocalProxyAuth() (string, error) {
+	return s.getString("subHappLocalProxyAuth")
+}
+
 func (s *SettingService) GetSubIncyEnableRouting() (bool, error) {
 	return s.getBool("subIncyEnableRouting")
 }
 
 func (s *SettingService) GetSubIncyRoutingRules() (string, error) {
 	return s.getString("subIncyRoutingRules")
+}
+
+func (s *SettingService) GetSubIncyAppAutoDetect() (bool, error) {
+	return s.getBool("subIncyAppAutoDetect")
+}
+
+func (s *SettingService) GetSubIncyProfileDescription() (string, error) {
+	return s.getString("subIncyProfileDescription")
+}
+
+func (s *SettingService) GetSubIncySortOrder() (string, error) {
+	return s.getString("subIncySortOrder")
+}
+
+func (s *SettingService) GetSubIncySupportEmail() (string, error) {
+	return s.getString("subIncySupportEmail")
+}
+
+func (s *SettingService) GetSubIncyAnnounceUrl() (string, error) {
+	return s.getString("subIncyAnnounceUrl")
+}
+
+func (s *SettingService) GetSubIncyPremiumUrl() (string, error) {
+	return s.getString("subIncyPremiumUrl")
+}
+
+func (s *SettingService) GetSubIncyBannerText() (string, error) {
+	return s.getString("subIncyBannerText")
+}
+
+func (s *SettingService) GetSubIncyBannerButtonText() (string, error) {
+	return s.getString("subIncyBannerButtonText")
+}
+
+func (s *SettingService) GetSubIncyBannerButtonUrl() (string, error) {
+	return s.getString("subIncyBannerButtonUrl")
+}
+
+func (s *SettingService) GetSubIncyBannerBgColor() (string, error) {
+	return s.getString("subIncyBannerBgColor")
+}
+
+func (s *SettingService) GetSubIncyBannerButtonColor() (string, error) {
+	return s.getString("subIncyBannerButtonColor")
+}
+
+func (s *SettingService) GetSubIncyHideUrl() (string, error) {
+	return s.getString("subIncyHideUrl")
+}
+
+func (s *SettingService) GetSubIncyHideCheck() (string, error) {
+	return s.getString("subIncyHideCheck")
+}
+
+func (s *SettingService) GetSubIncyNoLimitEnabled() (string, error) {
+	return s.getString("subIncyNoLimitEnabled")
+}
+
+func (s *SettingService) GetSubIncyPerAppEnable() (string, error) {
+	return s.getString("subIncyPerAppEnable")
+}
+
+func (s *SettingService) GetSubIncyPerAppMode() (string, error) {
+	return s.getString("subIncyPerAppMode")
+}
+
+func (s *SettingService) GetSubIncyPerAppList() (string, error) {
+	return s.getString("subIncyPerAppList")
+}
+
+func (s *SettingService) GetSubIncyFragmentationEnable() (string, error) {
+	return s.getString("subIncyFragmentationEnable")
+}
+
+func (s *SettingService) GetSubIncyFragmentLength() (string, error) {
+	return s.getString("subIncyFragmentLength")
+}
+
+func (s *SettingService) GetSubIncyFragmentInterval() (string, error) {
+	return s.getString("subIncyFragmentInterval")
+}
+
+func (s *SettingService) GetSubIncyFragmentPackets() (string, error) {
+	return s.getString("subIncyFragmentPackets")
+}
+
+func (s *SettingService) GetSubIncyNoisesEnable() (string, error) {
+	return s.getString("subIncyNoisesEnable")
+}
+
+func (s *SettingService) GetSubIncyNoisesType() (string, error) {
+	return s.getString("subIncyNoisesType")
+}
+
+func (s *SettingService) GetSubIncyNoisesPacket() (string, error) {
+	return s.getString("subIncyNoisesPacket")
+}
+
+func (s *SettingService) GetSubIncyNoisesDelay() (string, error) {
+	return s.getString("subIncyNoisesDelay")
+}
+
+func (s *SettingService) GetSubIncyResolveEnable() (string, error) {
+	return s.getString("subIncyResolveEnable")
+}
+
+func (s *SettingService) GetSubIncyResolveDnsDomain() (string, error) {
+	return s.getString("subIncyResolveDnsDomain")
+}
+
+func (s *SettingService) GetSubIncyResolveDnsIp() (string, error) {
+	return s.getString("subIncyResolveDnsIp")
 }
 
 func (s *SettingService) GetSubListen() (string, error) {
@@ -1047,6 +1563,48 @@ func (s *SettingService) GetSubUpdates() (string, error) {
 	return s.getString("subUpdates")
 }
 
+func (s *SettingService) GetSubRateLimitEnable() (bool, error) {
+	return s.getBool("subRateLimitEnable")
+}
+
+func (s *SettingService) GetSubRateLimit() (int, error) {
+	return s.getInt("subRateLimit")
+}
+
+func (s *SettingService) GetSubLeakAlertEnable() (bool, error) {
+	return s.getBool("subLeakAlertEnable")
+}
+
+func (s *SettingService) GetSubLeakAlertMaxIPs() (int, error) {
+	return s.getInt("subLeakAlertMaxIPs")
+}
+
+func (s *SettingService) GetSubLeakAlertWindowHours() (int, error) {
+	return s.getInt("subLeakAlertWindowHours")
+}
+
+func (s *SettingService) GetExternalSubUserAgent() (string, error) {
+	value, err := s.getString("externalSubUserAgent")
+	if err != nil {
+		return DefaultExternalSubUserAgent, err
+	}
+	if value = strings.TrimSpace(value); value == "" {
+		return DefaultExternalSubUserAgent, nil
+	}
+	return value, nil
+}
+
+func (s *SettingService) GetExternalSubUserAgentWithContext(ctx context.Context) (string, error) {
+	value, err := s.getStringWithContext(ctx, "externalSubUserAgent")
+	if err != nil {
+		return DefaultExternalSubUserAgent, err
+	}
+	if value = strings.TrimSpace(value); value == "" {
+		return DefaultExternalSubUserAgent, nil
+	}
+	return value, nil
+}
+
 func (s *SettingService) GetSubEncrypt() (bool, error) {
 	return s.getBool("subEncrypt")
 }
@@ -1059,12 +1617,24 @@ func (s *SettingService) GetSubURI() (string, error) {
 	return s.getString("subURI")
 }
 
+func (s *SettingService) GetSubURIWithContext(ctx context.Context) (string, error) {
+	return s.getStringWithContext(ctx, "subURI")
+}
+
 func (s *SettingService) GetSubJsonURI() (string, error) {
 	return s.getString("subJsonURI")
 }
 
+func (s *SettingService) GetSubJsonURIWithContext(ctx context.Context) (string, error) {
+	return s.getStringWithContext(ctx, "subJsonURI")
+}
+
 func (s *SettingService) GetSubClashEnable() (bool, error) {
 	return s.getBool("subClashEnable")
+}
+
+func (s *SettingService) GetSubPageEnable() (bool, error) {
+	return s.getBool(subPageEnableKey)
 }
 
 func (s *SettingService) GetSubClashPath() (string, error) {
@@ -1075,6 +1645,10 @@ func (s *SettingService) GetSubClashURI() (string, error) {
 	return s.getString("subClashURI")
 }
 
+func (s *SettingService) GetSubClashURIWithContext(ctx context.Context) (string, error) {
+	return s.getStringWithContext(ctx, "subClashURI")
+}
+
 func (s *SettingService) GetSubClashEnableRouting() (bool, error) {
 	return s.getBool("subClashEnableRouting")
 }
@@ -1083,12 +1657,20 @@ func (s *SettingService) GetSubClashRules() (string, error) {
 	return s.getString("subClashRules")
 }
 
+func (s *SettingService) GetSubClashRemoteDNS() (bool, error) {
+	return s.getBool("subClashRemoteDNS")
+}
+
 func (s *SettingService) GetSubJsonMux() (string, error) {
 	return s.getString("subJsonMux")
 }
 
 func (s *SettingService) GetSubJsonRules() (string, error) {
 	return s.getString("subJsonRules")
+}
+
+func (s *SettingService) GetSubJsonDomainStrategy() (string, error) {
+	return s.getString(subJsonDomainStrategyKey)
 }
 
 func (s *SettingService) GetSubJsonRoutingRules() (string, error) {
@@ -1478,17 +2060,56 @@ func (s *SettingService) SetOutboundDownThreshold(value int) error {
 	return s.setInt("outboundDownThreshold", value)
 }
 
+func (s *SettingService) GetNodeDownThreshold() (int, error) {
+	return s.getInt("nodeDownThreshold")
+}
+
+func (s *SettingService) SetNodeDownThreshold(value int) error {
+	return s.setInt("nodeDownThreshold", value)
+}
+
 // SecretClears marks redacted secrets the user explicitly emptied. Without a
 // flag, a blank submitted secret means "unchanged" (the field is always served
 // blank to the browser) and the stored value is preserved.
 type SecretClears struct {
-	TgBotToken      bool
-	LdapPassword    bool
-	SmtpPassword    bool
-	DiscordBotToken bool
+	TgBotToken       bool
+	LdapPassword     bool
+	SmtpPassword     bool
+	DiscordBotToken  bool
+	WechatWebhookURL bool
+	WechatToken      bool
 }
 
 func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears SecretClears) error {
+	preserveTrafficSelection := allSetting.NetworkTrafficMode == ""
+	if allSetting.PostgresAutoMaintenanceTime != nil {
+		if err := pgmaintenance.ValidateTime(*allSetting.PostgresAutoMaintenanceTime); err != nil {
+			return err
+		}
+	}
+	if seconds := allSetting.TrafficInformInterval; seconds != 0 && !validExternalTrafficInformInterval(seconds) {
+		return errors.New("external traffic inform interval must be between 5 and 3600 seconds")
+	}
+	if seconds := allSetting.NodeTrafficFetchTimeout; seconds != 0 && (seconds < 1 || seconds > 30) {
+		return errors.New("node traffic fetch timeout must be between 1 and 30 seconds")
+	}
+	if err := validateNetworkTrafficSettings(allSetting); err != nil {
+		return err
+	}
+	switch allSetting.SubHostSortMode {
+	case "":
+		allSetting.SubHostSortMode = "inbound-first"
+	case "inbound-first", "hosts-first":
+	default:
+		return errors.New("subscription host sort mode must be inbound-first or hosts-first")
+	}
+	switch allSetting.InboundListOrder {
+	case "":
+		allSetting.InboundListOrder = "id"
+	case "id", "remark", "port", "protocol", "subSortIndex":
+	default:
+		return errors.New("inbound list order must be id, remark, port, protocol, or subSortIndex")
+	}
 	switch allSetting.SubProfileMode {
 	case "", SubProfileModeNone, SubProfileModeBuiltin, SubProfileModeCustom:
 		allSetting.SubProfileMode = effectiveSubProfileMode(allSetting.SubProfileMode, allSetting.SubProfileUrl)
@@ -1496,6 +2117,15 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears 
 		return errors.New("subscription profile mode must be none, builtin, or custom")
 	}
 	if err := s.preserveRedactedSecrets(allSetting, clears); err != nil {
+		return err
+	}
+	if allSetting.TwoFactorEnable {
+		if !totp.ValidSecret(allSetting.TwoFactorToken) {
+			return errors.New("two-factor secret must be a non-empty base32 key")
+		}
+		allSetting.TwoFactorToken = totp.NormalizeSecret(allSetting.TwoFactorToken)
+	}
+	if err := validateWechatSettings(allSetting); err != nil {
 		return err
 	}
 	if err := validateSettingsURLs(allSetting); err != nil {
@@ -1507,7 +2137,24 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears 
 	if err := validateSubJsonDnsSetting(allSetting); err != nil {
 		return err
 	}
+	if err := validateFinalMaskJSONSalamander(allSetting.SubJsonFinalMask); err != nil {
+		return err
+	}
 	if err := allSetting.CheckValid(); err != nil {
+		return err
+	}
+	listeners, err := allSettingListeners(allSetting)
+	if err != nil {
+		return err
+	}
+	current, err := livePanelListeners()
+	if err != nil {
+		return err
+	}
+	if err := checkChangedListenAddresses(current, listeners); err != nil {
+		return err
+	}
+	if err := checkPanelListenersFreeFrom(database.GetDB(), current, listeners); err != nil {
 		return err
 	}
 
@@ -1516,18 +2163,52 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears 
 	fields := reflect_util.GetFields(t)
 
 	db := database.GetDB()
-	return db.Transaction(func(tx *gorm.DB) error {
+	if err := db.Transaction(func(tx *gorm.DB) error {
 		var existing []*model.Setting
 		if err := tx.Find(&existing).Error; err != nil {
 			return err
 		}
 		byKey := make(map[string]*model.Setting, len(existing))
+		currentTraffic := networkTrafficConfig{}
 		for _, st := range existing {
 			byKey[st.Key] = st
+			switch st.Key {
+			case "networkTrafficMode":
+				currentTraffic.mode = st.Value
+			case "networkTrafficInterface":
+				currentTraffic.iface = st.Value
+			}
+		}
+		if err := validateNetworkTrafficInterfaceChange(allSetting, currentTraffic); err != nil {
+			return err
 		}
 		for _, field := range fields {
-			key := field.Tag.Get("json")
+			key, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+			// Older clients omit this pair; skipping its writes also preserves
+			// explicit selections committed concurrently with an unrelated save.
+			if preserveTrafficSelection && (key == "networkTrafficMode" || key == "networkTrafficInterface") {
+				continue
+			}
+			if (key == externalTrafficInformIntervalKey && allSetting.TrafficInformInterval == 0) ||
+				(key == restartOnDepletedKey && allSetting.RestartOnClientDepleted == nil) ||
+				(key == subPageEnableKey && allSetting.SubPageEnable == nil) ||
+				(key == "subLeakAlertEnable" && allSetting.SubLeakAlertEnable == nil) ||
+				(key == subJsonDomainStrategyKey && allSetting.SubJsonDomainStrategy == "") ||
+				(key == "subLeakAlertMaxIPs" && allSetting.SubLeakAlertMaxIPs == 0) ||
+				(key == "subLeakAlertWindowHours" && allSetting.SubLeakAlertWindowHours == 0) ||
+				(key == nodeFetchTimeoutKey && allSetting.NodeTrafficFetchTimeout == 0) {
+				continue
+			}
 			fieldV := v.FieldByName(field.Name)
+			if key == pgmaintenance.EnabledSettingKey || key == pgmaintenance.TimeSettingKey {
+				if fieldV.IsNil() {
+					continue
+				}
+				fieldV = fieldV.Elem()
+			}
+			if key == restartOnDepletedKey || key == subPageEnableKey || key == "subLeakAlertEnable" {
+				fieldV = fieldV.Elem()
+			}
 			value := fmt.Sprint(fieldV.Interface())
 			if st, ok := byKey[key]; ok {
 				if st.Value == value {
@@ -1544,7 +2225,11 @@ func (s *SettingService) UpdateAllSetting(allSetting *entity.AllSetting, clears 
 			}
 		}
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	InvalidateSettingsCache()
+	return nil
 }
 
 func validateSubUserAgentRegexes(allSetting *entity.AllSetting) error {
@@ -1625,17 +2310,32 @@ func (s *SettingService) preserveRedactedSecrets(allSetting *entity.AllSetting, 
 		}
 		allSetting.DiscordBotToken = value
 	}
+	if !clears.WechatWebhookURL && strings.TrimSpace(allSetting.WechatWebhookURL) == "" {
+		value, err := s.GetWechatWebhookURL()
+		if err != nil {
+			return err
+		}
+		allSetting.WechatWebhookURL = value
+	}
+	if !clears.WechatToken && strings.TrimSpace(allSetting.WechatToken) == "" {
+		value, err := s.GetWechatToken()
+		if err != nil {
+			return err
+		}
+		allSetting.WechatToken = value
+	}
 	return nil
 }
 
 func validateSettingsURLs(allSetting *entity.AllSetting) error {
-	if allSetting.ExternalTrafficInformURI != "" {
-		u, err := SanitizeHTTPURL(allSetting.ExternalTrafficInformURI)
-		if err != nil {
-			return common.NewError("external traffic inform URI is invalid:", err)
-		}
-		allSetting.ExternalTrafficInformURI = u
+	informURI, err := SanitizeHTTPURL(allSetting.ExternalTrafficInformURI)
+	if err != nil {
+		return common.NewError("external traffic inform URI is invalid:", err)
 	}
+	if allSetting.ExternalTrafficInformEnable && informURI == "" {
+		return errors.New("external traffic inform URI is required when enabled")
+	}
+	allSetting.ExternalTrafficInformURI = informURI
 	if allSetting.TgBotAPIServer != "" {
 		u, err := SanitizeHTTPURL(allSetting.TgBotAPIServer)
 		if err != nil {
@@ -1654,6 +2354,10 @@ func validateSettingsURLs(allSetting *entity.AllSetting) error {
 		&allSetting.SubHappFallbackUrl,
 		&allSetting.SubHappSubInfoButtonLink,
 		&allSetting.SubHappSubExpireButtonLink,
+		&allSetting.SubIncyAnnounceUrl,
+		&allSetting.SubIncyPremiumUrl,
+		&allSetting.SubIncyBannerButtonUrl,
+		&allSetting.SubIncyResolveDnsDomain,
 	} {
 		if strings.TrimSpace(*ptr) != "" {
 			*ptr = common.EnsureURLScheme(strings.TrimSpace(*ptr))
@@ -1752,10 +2456,44 @@ func (s *SettingService) BuildSubURIBase(host string) string {
 	if subTLS {
 		scheme = "https"
 	}
-	if (subPort == 443 && subTLS) || (subPort == 80 && !subTLS) {
-		return scheme + "://" + subDomain
+	omitPort := (subPort == 443 && subTLS) || (subPort == 80 && !subTLS)
+	return scheme + "://" + common.FormatAuthority(subDomain, subPort, !omitPort)
+}
+
+type PanelSubscriptionLinks struct {
+	Enable     bool
+	JSONEnable bool
+	URI        string
+	JSONURI    string
+}
+
+func (s *SettingService) GetPanelSubscriptionLinks(host string) (PanelSubscriptionLinks, error) {
+	var links PanelSubscriptionLinks
+	var err error
+	if links.Enable, err = s.GetSubEnable(); err != nil {
+		return links, err
 	}
-	return fmt.Sprintf("%s://%s:%d", scheme, subDomain, subPort)
+	if links.JSONEnable, err = s.GetSubJsonEnable(); err != nil {
+		return links, err
+	}
+	if links.URI, err = s.GetSubURI(); err != nil {
+		return links, err
+	}
+	if links.JSONURI, err = s.GetSubJsonURI(); err != nil {
+		return links, err
+	}
+	if (links.Enable && links.URI == "") || (links.JSONEnable && links.JSONURI == "") {
+		base := s.BuildSubURIBase(host)
+		if links.Enable && links.URI == "" {
+			path, _ := s.GetSubPath()
+			links.URI = base + path
+		}
+		if links.JSONEnable && links.JSONURI == "" {
+			path, _ := s.GetSubJsonPath()
+			links.JSONURI = base + path
+		}
+	}
+	return links, nil
 }
 
 func (s *SettingService) GetDefaultSettings(host string) (any, error) {
@@ -1769,12 +2507,8 @@ func (s *SettingService) GetDefaultSettings(host string) (any, error) {
 		"tgBotEnable":      func() (any, error) { return s.GetTgbotEnabled() },
 		"subThemeDir":      func() (any, error) { return s.GetSubThemeDir() },
 		"happLinkEnable":   func() (any, error) { return s.GetHappLinkEnable() },
-		"subEnable":        func() (any, error) { return s.GetSubEnable() },
-		"subJsonEnable":    func() (any, error) { return s.GetSubJsonEnable() },
 		"subClashEnable":   func() (any, error) { return s.GetSubClashEnable() },
 		"subTitle":         func() (any, error) { return s.GetSubTitle() },
-		"subURI":           func() (any, error) { return s.GetSubURI() },
-		"subJsonURI":       func() (any, error) { return s.GetSubJsonURI() },
 		"subClashURI":      func() (any, error) { return s.GetSubClashURI() },
 		"datepicker":       func() (any, error) { return s.GetDatepicker() },
 		"ipLimitEnable":    func() (any, error) { return s.GetIpLimitEnable() },
@@ -1795,48 +2529,29 @@ func (s *SettingService) GetDefaultSettings(host string) (any, error) {
 		result[key] = value
 	}
 
-	subEnable := result["subEnable"].(bool)
-	subJsonEnable := false
-	if v, ok := result["subJsonEnable"]; ok {
-		if b, ok2 := v.(bool); ok2 {
-			subJsonEnable = b
-		}
+	links, err := s.GetPanelSubscriptionLinks(host)
+	if err != nil {
+		return "", err
 	}
-	subClashEnable := false
-	if v, ok := result["subClashEnable"]; ok {
-		if b, ok2 := v.(bool); ok2 {
-			subClashEnable = b
-		}
+	result["subEnable"] = links.Enable
+	result["subJsonEnable"] = links.JSONEnable
+	result["subURI"] = links.URI
+	result["subJsonURI"] = links.JSONURI
+	if result["subClashEnable"].(bool) && result["subClashURI"].(string) == "" {
+		path, _ := s.GetSubClashPath()
+		result["subClashURI"] = s.BuildSubURIBase(host) + path
 	}
-	if (subEnable && result["subURI"].(string) == "") || (subJsonEnable && result["subJsonURI"].(string) == "") || (subClashEnable && result["subClashURI"].(string) == "") {
-		subURI := s.BuildSubURIBase(host)
-		subTitle, _ := s.GetSubTitle()
-		subPath, _ := s.GetSubPath()
-		subJsonPath, _ := s.GetSubJsonPath()
-		subClashPath, _ := s.GetSubClashPath()
-		if subEnable && result["subURI"].(string) == "" {
-			result["subURI"] = subURI + subPath
-		}
-		if result["subTitle"].(string) == "" {
-			result["subTitle"] = subTitle
-		}
-		if subJsonEnable && result["subJsonURI"].(string) == "" {
-			result["subJsonURI"] = subURI + subJsonPath
-		}
-		if subClashEnable && result["subClashURI"].(string) == "" {
-			result["subClashURI"] = subURI + subClashPath
-		}
-	}
-
 	return result, nil
 }
 
 var factoryDefaultSecretKeys = map[string]bool{
-	"tgBotToken":      true,
-	"twoFactorToken":  true,
-	"ldapPassword":    true,
-	"smtpPassword":    true,
-	"discordBotToken": true,
+	"tgBotToken":       true,
+	"twoFactorToken":   true,
+	"ldapPassword":     true,
+	"smtpPassword":     true,
+	"discordBotToken":  true,
+	"wechatWebhookURL": true,
+	"wechatToken":      true,
 }
 
 /*
@@ -1851,8 +2566,12 @@ xrayTemplateConfig) are excluded structurally rather than by deny-list.
 func (s *SettingService) GetFactoryDefaults() map[string]string {
 	result := make(map[string]string)
 	for _, field := range reflect_util.GetFields(reflect.TypeFor[entity.AllSetting]()) {
-		key := field.Tag.Get("json")
+		key, _, _ := strings.Cut(field.Tag.Get("json"), ",")
 		if key == "" || factoryDefaultSecretKeys[key] {
+			continue
+		}
+		if key == restartOnDepletedKey {
+			result[key] = defaultValueMap["restartXrayOnClientDisable"]
 			continue
 		}
 		if value, ok := defaultValueMap[key]; ok {

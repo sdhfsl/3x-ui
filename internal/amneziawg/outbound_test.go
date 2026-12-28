@@ -2,6 +2,7 @@ package amneziawg
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	wgutil "github.com/mhsanaei/3x-ui/v3/internal/util/wireguard"
@@ -253,6 +254,41 @@ func TestInstanceFromOutbound_RejectsUnparseableAllowedIP(t *testing.T) {
 	}
 }
 
+// wg/awg read a bare address as a single host, and the panel's own vpn:// links
+// carry one when Client AllowedIPs lists it; the import must not drop the outbound.
+func TestAmneziaWGOutboundAcceptsBareAllowedIPAddress(t *testing.T) {
+	m := validOutboundMapT(t)
+	peer(m)["allowedIPs"] = []string{"1.2.3.4", "10.0.0.0/8", "fd00::1"}
+	bs, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateAmneziaWGOutbound("t", wrapOutboundSettings(bs)); err != nil {
+		t.Fatalf("ValidateAmneziaWGOutbound: %v", err)
+	}
+	inst, ok := InstanceFromOutbound("t", wrapOutboundSettings(bs))
+	if !ok {
+		t.Fatal("InstanceFromOutbound dropped an outbound with a bare allowedIPs address")
+	}
+	want := []string{"1.2.3.4/32", "10.0.0.0/8", "fd00::1/128"}
+	if got := inst.Peers[0].AllowedIPs; !slices.Equal(got, want) {
+		t.Fatalf("AllowedIPs = %v, want %v", got, want)
+	}
+}
+
+// wg-quick parses AllowedIPs with inet_pton, which rejects a zone suffix.
+func TestValidateAmneziaWGOutbound_RejectsScopedAllowedIP(t *testing.T) {
+	m := validOutboundMapT(t)
+	peer(m)["allowedIPs"] = []string{"fe80::1%eth0"}
+	bs, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateAmneziaWGOutbound("t", wrapOutboundSettings(bs)); err == nil {
+		t.Fatal("scoped allowedIPs address must be rejected")
+	}
+}
+
 func TestValidateAmneziaWGOutbound_RejectsControlCharInIParams(t *testing.T) {
 	for _, field := range []string{"i1", "i2", "i3", "i4", "i5"} {
 		t.Run(field, func(t *testing.T) {
@@ -308,5 +344,27 @@ func TestValidateAmneziaWGOutbound_DNSField(t *testing.T) {
 		if err := ValidateAmneziaWGOutbound("t", wrapOutboundSettings(bs)); err == nil {
 			t.Fatalf("invalid dns %q accepted", d)
 		}
+	}
+}
+
+// An outbound's S values are dictated by the remote server and received here on
+// Linux, so the iOS receive-buffer cap on inbounds must not refuse them.
+func TestValidateAmneziaWGOutbound_AcceptsRemotePaddingPastTheIOSCap(t *testing.T) {
+	m := validOutboundMapT(t)
+	m["s1"], m["s2"], m["s3"] = 2000, 3000, 4000
+	bs, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateAmneziaWGOutbound("t", wrapOutboundSettings(bs)); err != nil {
+		t.Fatalf("remote server padding S1=2000 S2=3000 S3=4000 refused: %v", err)
+	}
+
+	m["s1"] = 65536
+	if bs, err = json.Marshal(m); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateAmneziaWGOutbound("t", wrapOutboundSettings(bs)); err == nil {
+		t.Fatal("S1=65536 is past amneziawg-go's uint16 UAPI width and must be refused")
 	}
 }

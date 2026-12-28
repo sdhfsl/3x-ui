@@ -2,22 +2,29 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/mhsanaei/3x-ui/v3/internal/logger"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/middleware"
 	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/service/panel"
 
 	"github.com/gin-gonic/gin"
 )
 
 type NodeController struct {
-	nodeService service.NodeService
-	xrayService service.XrayService
+	nodeService  service.NodeService
+	panelService panel.PanelService
+	xrayService  service.XrayService
+	localStatus  func() *service.Status
 }
 
 func NewNodeController(g *gin.RouterGroup) *NodeController {
@@ -28,6 +35,7 @@ func NewNodeController(g *gin.RouterGroup) *NodeController {
 
 func (a *NodeController) initRouter(g *gin.RouterGroup) {
 	g.GET("/list", a.list)
+	g.GET("/overview", a.overview)
 	g.GET("/get/:id", a.get)
 	g.GET("/webCert/:id", a.webCert)
 
@@ -41,7 +49,12 @@ func (a *NodeController) initRouter(g *gin.RouterGroup) {
 	g.POST("/inbounds", a.inbounds)
 	g.POST("/probe/:id", a.probe)
 	g.POST("/updatePanel", a.updatePanel)
+	g.POST("/restartXray/:id", a.restartXray)
+	g.POST("/restartPanel/:id", a.restartPanel)
 	g.GET("/history/:id/:metric/:bucket", a.history)
+	g.POST("/pendingDeletes/:id", a.pendingDeletes)
+	g.GET("/routing", a.sharedRouting)
+	g.POST("/routing", a.saveSharedRouting)
 	g.POST("/mtls/ca", a.mtlsCa)
 	g.POST("/mtls/trustCA", a.setMtlsTrustCA)
 	g.POST("/mtls/reloadClient", a.reloadMtlsClient)
@@ -108,6 +121,15 @@ func (a *NodeController) get(c *gin.Context) {
 		return
 	}
 	jsonObj(c, n, nil)
+}
+
+func (a *NodeController) overview(c *gin.Context) {
+	var local *service.Status
+	if a.localStatus != nil {
+		local = a.localStatus()
+	}
+	view, err := a.nodeService.GetNodeOverview(local)
+	jsonMsgObj(c, I18nWeb(c, "pages.nodes.toasts.list"), view, err)
 }
 
 // webCert returns the node's own web TLS certificate/key file paths so the
@@ -325,8 +347,13 @@ func (a *NodeController) probe(c *gin.Context) {
 	} else {
 		patch.Status = "online"
 	}
-	if err := a.nodeService.UpdateHeartbeat(id, patch); err != nil {
+	updated, err := a.nodeService.UpdateHeartbeatForManualProbe(c.Request.Context(), n, patch)
+	if err != nil {
 		jsonMsg(c, I18nWeb(c, "pages.nodes.toasts.test"), err)
+		return
+	}
+	if !updated {
+		jsonMsg(c, I18nWeb(c, "pages.nodes.toasts.test"), service.ErrStaleNodeHeartbeat)
 		return
 	}
 	jsonObj(c, patch.ToUI(probeErr == nil), nil)
@@ -334,8 +361,9 @@ func (a *NodeController) probe(c *gin.Context) {
 
 func (a *NodeController) updatePanel(c *gin.Context) {
 	var req struct {
-		Ids []int `json:"ids"`
-		Dev bool  `json:"dev"`
+		Ids     []int  `json:"ids"`
+		Dev     *bool  `json:"dev"`
+		Channel string `json:"channel"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), err)
@@ -345,8 +373,71 @@ func (a *NodeController) updatePanel(c *gin.Context) {
 		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), fmt.Errorf("no nodes selected"))
 		return
 	}
-	results, err := a.nodeService.UpdatePanels(req.Ids, req.Dev)
+	channel := strings.TrimSpace(req.Channel)
+	if channel != "" && req.Dev != nil {
+		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), fmt.Errorf("channel cannot be combined with dev"))
+		return
+	}
+	var opts service.PanelUpdateOptions
+	switch channel {
+	case "":
+		// Legacy contract: omitted/null/false dev omits the wire field; true requests dev.
+		if req.Dev != nil && *req.Dev {
+			opts = service.PanelUpdateOptions{Mode: service.PanelUpdateExplicitChannel, Dev: true}
+		} else {
+			opts = service.PanelUpdateOptions{Mode: service.PanelUpdateLegacy}
+		}
+	case "preserve":
+		opts = service.PanelUpdateOptions{
+			Mode:          service.PanelUpdatePreserveChannel,
+			ResolveLatest: a.panelService.LatestPublishedVersion,
+		}
+	case "stable":
+		opts = service.PanelUpdateOptions{
+			Mode:                     service.PanelUpdateExplicitChannel,
+			Dev:                      false,
+			ValidateExplicitReceiver: true,
+		}
+	case "dev":
+		opts = service.PanelUpdateOptions{
+			Mode:                     service.PanelUpdateExplicitChannel,
+			Dev:                      true,
+			ValidateExplicitReceiver: true,
+		}
+	default:
+		jsonMsg(c, I18nWeb(c, "somethingWentWrong"), fmt.Errorf("invalid update channel %q", channel))
+		return
+	}
+	results, err := a.nodeService.UpdatePanelsWithOptions(req.Ids, opts)
 	jsonMsgObj(c, I18nWeb(c, "pages.nodes.toasts.updateStarted"), results, err)
+}
+
+func (a *NodeController) restartXray(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		jsonMsg(c, I18nWeb(c, "pages.nodes.restartXray"), fmt.Errorf("invalid node ID"))
+		return
+	}
+	err = a.nodeService.RestartXray(c.Request.Context(), id)
+	if err != nil {
+		jsonMsg(c, I18nWeb(c, "pages.nodes.restartXray"), err)
+		return
+	}
+	jsonMsg(c, I18nWeb(c, "pages.nodes.toasts.xrayRestarted"), nil)
+}
+
+func (a *NodeController) restartPanel(c *gin.Context) {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		jsonMsg(c, I18nWeb(c, "pages.nodes.restartPanel"), fmt.Errorf("invalid node ID"))
+		return
+	}
+	err = a.nodeService.RestartPanel(c.Request.Context(), id)
+	if err != nil {
+		jsonMsg(c, I18nWeb(c, "pages.nodes.restartPanel"), err)
+		return
+	}
+	jsonMsg(c, I18nWeb(c, "pages.nodes.toasts.panelRestartAccepted"), nil)
 }
 
 func (a *NodeController) history(c *gin.Context) {
@@ -366,4 +457,103 @@ func (a *NodeController) history(c *gin.Context) {
 		return
 	}
 	jsonObj(c, a.nodeService.AggregateNodeMetric(id, metric, bucket, 60), nil)
+}
+
+func (a *NodeController) pendingDeletes(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		jsonMsg(c, I18nWeb(c, "pages.nodes.toasts.obtain"), service.ErrInvalidNodeID)
+		return
+	}
+	var req service.NodePendingDeletesRequest
+	if c.Request.Body != nil {
+		dec := json.NewDecoder(c.Request.Body)
+		if decErr := dec.Decode(&req); decErr != nil {
+			if !errors.Is(decErr, io.EOF) {
+				var maxErr *http.MaxBytesError
+				if errors.As(decErr, &maxErr) {
+					c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{"success": false, "msg": "request body too large"})
+					return
+				}
+				jsonMsg(c, I18nWeb(c, "pages.nodes.toasts.obtain"), service.ErrInvalidPendingDeletesQuery)
+				return
+			}
+		} else {
+			var extra any
+			if trailErr := dec.Decode(&extra); trailErr != io.EOF {
+				jsonMsg(c, I18nWeb(c, "pages.nodes.toasts.obtain"), service.ErrInvalidPendingDeletesQuery)
+				return
+			}
+		}
+	}
+	params := service.NodePendingDeletesParams{
+		AfterEmail: req.AfterEmail,
+	}
+	if req.Limit != nil {
+		if *req.Limit <= 0 {
+			jsonMsg(c, I18nWeb(c, "pages.nodes.toasts.obtain"), service.ErrInvalidPendingDeletesQuery)
+			return
+		}
+		params.Limit = *req.Limit
+	}
+	if req.IncludeSummary != nil {
+		params.IncludeSummary = *req.IncludeSummary
+	} else {
+		params.IncludeSummary = params.AfterEmail == ""
+	}
+
+	page, err := a.nodeService.GetNodePendingDeletes(c.Request.Context(), id, params)
+	if err != nil {
+		jsonMsg(c, I18nWeb(c, "pages.nodes.toasts.obtain"), sanitizePendingDeletesError(err))
+		return
+	}
+	jsonObj(c, page, nil)
+}
+
+func sanitizePendingDeletesError(err error) error {
+	switch {
+	case errors.Is(err, service.ErrInvalidNodeID):
+		return service.ErrInvalidNodeID
+	case errors.Is(err, service.ErrNodeNotFound):
+		return service.ErrNodeNotFound
+	case errors.Is(err, service.ErrInvalidPendingDeletesQuery):
+		return service.ErrInvalidPendingDeletesQuery
+	case errors.Is(err, context.Canceled):
+		return errors.New("request canceled")
+	case errors.Is(err, context.DeadlineExceeded):
+		return errors.New("request timed out")
+	default:
+		return errors.New("failed to load pending node deletes")
+	}
+}
+
+// sharedRouting returns the routing rules this panel keeps on its selected nodes.
+func (a *NodeController) sharedRouting(c *gin.Context) {
+	shared, err := a.nodeService.GetSharedRouting()
+	if err != nil {
+		jsonMsg(c, I18nWeb(c, "get"), err)
+		return
+	}
+	jsonObj(c, shared, nil)
+}
+
+// saveSharedRouting stores the rule list and the nodes that must hold it; the node
+// sync job then delivers it and removes it from the nodes that were deselected.
+func (a *NodeController) saveSharedRouting(c *gin.Context) {
+	var req struct {
+		Rules   json.RawMessage `json:"rules"`
+		NodeIds []int           `json:"nodeIds"`
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, sharedRoutingBodyLimit)
+	if err := c.ShouldBindJSON(&req); err != nil {
+		jsonMsg(c, I18nWeb(c, "pages.nodes.routing.saved"), err)
+		return
+	}
+	shared, err := a.nodeService.SaveSharedRouting(req.Rules, req.NodeIds)
+	if err != nil {
+		jsonMsg(c, I18nWeb(c, "pages.nodes.routing.saved"), err)
+		return
+	}
+	jsonMsgObj(c, I18nWeb(c, "pages.nodes.routing.saved"), shared, nil)
 }

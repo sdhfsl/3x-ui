@@ -4,10 +4,22 @@ const port = z.number().int().min(1).max(65535);
 const nonNegativeInt = z.number().int().min(0);
 const absolutePath = z.string().regex(/^\//, 'pages.settings.validation.pathLeadingSlash');
 
+export const NetworkTrafficModeSchema = z.enum(['legacy', 'auto', 'manual']);
+export type NetworkTrafficMode = z.infer<typeof NetworkTrafficModeSchema>;
+
 export const SubProfileModeSchema = z.enum(['none', 'builtin', 'custom']);
 export type SubProfileMode = z.infer<typeof SubProfileModeSchema>;
 
-export const AllSettingSchema = z
+export const SubHostSortModeSchema = z.enum(['inbound-first', 'hosts-first']);
+export type SubHostSortMode = z.infer<typeof SubHostSortModeSchema>;
+
+export const InboundListOrderSchema = z.enum(['id', 'remark', 'port', 'protocol', 'subSortIndex']);
+export type InboundListOrder = z.infer<typeof InboundListOrderSchema>;
+
+export const WechatModeSchema = z.enum(['wecom', 'webhook']);
+export type WechatMode = z.infer<typeof WechatModeSchema>;
+
+export const AllSettingFieldsSchema = z
   .object({
     webListen: z.string().optional(),
     webDomain: z.string().optional(),
@@ -16,16 +28,26 @@ export const AllSettingSchema = z
     webKeyFile: z.string().optional(),
     webBasePath: absolutePath.optional(),
     sessionMaxAge: z.number().int().min(1).max(525600).optional(),
+    publicIpRefreshMinutes: z.number().int().min(0).max(10080).optional(),
+    publicIpv6Detect: z.boolean().optional(),
+    publicIpv4Override: z.string().optional(),
+    publicIpv6Override: z.string().optional(),
     trustedProxyCIDRs: z.string().optional(),
     realityScanCandidates: z.string().optional(),
     ipLimitAllowlist: z.string().optional(),
     panelOutbound: z.string().optional(),
+    networkTrafficMode: NetworkTrafficModeSchema.optional(),
+    networkTrafficInterface: z.string().max(255).optional(),
     pageSize: z.number().int().min(0).max(1000).optional(),
     expireDiff: nonNegativeInt.optional(),
     trafficDiff: nonNegativeInt.max(100).optional(),
     remarkTemplate: z.string().optional(),
     subShowIdentityOnAllLinks: z.boolean().optional(),
     subInfoNodeEnable: z.boolean().optional(),
+    subHwidRejectWithConfig: z.boolean().optional(),
+    subHwidManualImportOnPage: z.boolean().optional(),
+    subHostSortMode: SubHostSortModeSchema.optional(),
+    inboundListOrder: InboundListOrderSchema.optional(),
     subCalendarExpireInclusive: z.boolean().optional(),
     subExpiredTemplate: z.string().optional(),
     subTrafficDepletedTemplate: z.string().optional(),
@@ -39,6 +61,9 @@ export const AllSettingSchema = z
     tgBotBackup: z.boolean().optional(),
     tgCpu: z.number().int().min(0).max(100).optional(),
     outboundDownThreshold: z.number().int().min(1).max(100).optional(),
+    nodeDownThreshold: z.number().int().min(1).max(100).optional(),
+    clientTrafficAlertMB: z.number().int().min(0).max(104857600).optional(),
+    clientTrafficAlertMinutes: z.number().int().min(0).max(1440).optional(),
     tgLang: z.string().optional(),
     twoFactorEnable: z.boolean().optional(),
     twoFactorToken: z.string().optional(),
@@ -65,22 +90,40 @@ export const AllSettingSchema = z
     subPath: absolutePath.optional(),
     subJsonPath: absolutePath.optional(),
     subClashEnable: z.boolean().optional(),
+    subPageEnable: z.boolean().optional(),
     subClashPath: absolutePath.optional(),
     subDomain: z.string().optional(),
     externalTrafficInformEnable: z.boolean().optional(),
     externalTrafficInformURI: z.string().optional(),
+    externalTrafficInformInterval: z.number().int().min(5).max(3600).optional(),
     restartXrayOnClientDisable: z.boolean().optional(),
+    restartXrayOnClientDepleted: z.boolean().optional(),
+    nodeTrafficFetchTimeout: z.number().int().min(1).max(30).optional(),
+    postgresAutoMaintenanceEnabled: z.boolean().optional(),
+    postgresAutoMaintenanceTime: z
+      .string()
+      .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'pages.settings.postgresMaintenanceInvalidTime')
+      .optional(),
+    mcpEnable: z.boolean().optional(),
     subCertFile: z.string().optional(),
     subKeyFile: z.string().optional(),
+    externalSubUserAgent: z.string().max(512).optional(),
     subUpdates: z.number().int().min(0).max(525600).optional(),
+    subRateLimitEnable: z.boolean().optional(),
+    subRateLimit: z.number().int().min(1).max(1000).optional(),
+    subLeakAlertEnable: z.boolean().optional(),
+    subLeakAlertMaxIPs: z.number().int().min(2).max(100).optional(),
+    subLeakAlertWindowHours: z.number().int().min(1).max(168).optional(),
     subEncrypt: z.boolean().optional(),
     subURI: z.string().optional(),
     subJsonURI: z.string().optional(),
     subClashURI: z.string().optional(),
     subClashEnableRouting: z.boolean().optional(),
     subClashRules: z.string().optional(),
+    subClashRemoteDNS: z.boolean().optional(),
     subJsonMux: z.string().optional(),
     subJsonRules: z.string().optional(),
+    subJsonDomainStrategy: z.string().optional(),
     subJsonRoutingRules: z.string().optional(),
     subJsonDns: z.string().optional(),
     subJsonFinalMask: z.string().optional(),
@@ -109,6 +152,35 @@ export const AllSettingSchema = z
     subHappAutoConnectType: z.string().optional(),
     subHappPerAppMode: z.string().optional(),
     subHappPerAppList: z.string().optional(),
+    subHappLocalProxyAuth: z.string().optional(),
+    subIncyAppAutoDetect: z.boolean().optional(),
+    subIncyProfileDescription: z.string().optional(),
+    subIncySortOrder: z.string().optional(),
+    subIncySupportEmail: z.string().optional(),
+    subIncyAnnounceUrl: z.string().optional(),
+    subIncyPremiumUrl: z.string().optional(),
+    subIncyBannerText: z.string().optional(),
+    subIncyBannerButtonText: z.string().optional(),
+    subIncyBannerButtonUrl: z.string().optional(),
+    subIncyBannerBgColor: z.string().optional(),
+    subIncyBannerButtonColor: z.string().optional(),
+    subIncyHideUrl: z.string().optional(),
+    subIncyHideCheck: z.string().optional(),
+    subIncyNoLimitEnabled: z.string().optional(),
+    subIncyPerAppEnable: z.string().optional(),
+    subIncyPerAppMode: z.string().optional(),
+    subIncyPerAppList: z.string().optional(),
+    subIncyFragmentationEnable: z.string().optional(),
+    subIncyFragmentLength: z.string().optional(),
+    subIncyFragmentInterval: z.string().optional(),
+    subIncyFragmentPackets: z.string().optional(),
+    subIncyNoisesEnable: z.string().optional(),
+    subIncyNoisesType: z.string().optional(),
+    subIncyNoisesPacket: z.string().optional(),
+    subIncyNoisesDelay: z.string().optional(),
+    subIncyResolveEnable: z.string().optional(),
+    subIncyResolveDnsDomain: z.string().optional(),
+    subIncyResolveDnsIp: z.string().optional(),
     timeLocation: z.string().optional(),
     ldapEnable: z.boolean().optional(),
     ldapHost: z.string().optional(),
@@ -149,8 +221,32 @@ export const AllSettingSchema = z
     discordMemory: z.number().int().min(0).max(100).optional(),
     discordLang: z.string().optional(),
     discordEnabledEvents: z.string().optional(),
+    wechatEnable: z.boolean().optional(),
+    wechatMode: WechatModeSchema.optional(),
+    wechatWebhookURL: z.string().optional(),
+    hasWechatWebhookURL: z.boolean().optional(),
+    clearWechatWebhookURL: z.boolean().optional(),
+    wechatToken: z.string().optional(),
+    hasWechatToken: z.boolean().optional(),
+    clearWechatToken: z.boolean().optional(),
+    wechatLang: z.string().optional(),
+    wechatReportEnable: z.boolean().optional(),
+    wechatRunTime: z.string().optional(),
+    wechatEnabledEvents: z.string().optional(),
+    wechatCpu: z.number().int().min(0).max(100).optional(),
+    wechatMemory: z.number().int().min(0).max(100).optional(),
   })
   .loose();
+
+export const AllSettingSchema = AllSettingFieldsSchema.superRefine((setting, context) => {
+  if (setting.networkTrafficMode === 'manual' && !setting.networkTrafficInterface) {
+    context.addIssue({
+      code: 'custom',
+      path: ['networkTrafficInterface'],
+      message: 'pages.settings.networkTrafficUnavailable',
+    });
+  }
+});
 
 export type AllSettingInput = z.infer<typeof AllSettingSchema>;
 
@@ -158,9 +254,21 @@ export type AllSettingInput = z.infer<typeof AllSettingSchema>;
 // enforced its 2,048-character limit. Accept those values when reading so the
 // settings page can display and let users correct them, while keeping the
 // stricter schema above for outgoing updates.
-export const AllSettingResponseSchema = AllSettingSchema.extend({
+export const AllSettingResponseSchema = AllSettingFieldsSchema.extend({
   subJsonUserAgentRegex: z.string().optional(),
   subClashUserAgentRegex: z.string().optional(),
+  postgresAutoMaintenanceStatus: z
+    .enum([
+      'disabled',
+      'ready',
+      'not_configured',
+      'unsupported',
+      'running',
+      'skipped',
+      'last_run_successful',
+      'recovery_required',
+    ])
+    .optional(),
 });
 
 export const FactoryDefaultsSchema = z.record(z.string(), z.string());

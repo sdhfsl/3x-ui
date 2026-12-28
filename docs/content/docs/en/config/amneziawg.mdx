@@ -1,6 +1,6 @@
 ---
 title: AmneziaWG
-description: Set up an AmneziaWG inbound in 3x-ui — obfuscation parameters, native IPv6, per-client port-forwarding, and routing client traffic through Xray.
+description: Configure embedded or optional Linux kernel AmneziaWG inbounds in 3x-ui.
 icon: Lock
 ---
 
@@ -30,6 +30,7 @@ fingerprint gets through.
 | **Subnet**                | The tunnel's IPv4 subnet (e.g. `10.8.1.0/24`); each client gets an address from it. |
 | **MTU**                   | Interface MTU. Leave at the default unless you have a reason to change it. |
 | **DNS (primary/secondary)** | Seeded into downloadable client configs; the server's own interface doesn't need one. |
+| **Client AllowedIPs**     | Comma-separated IPs/CIDRs written to `[Peer] AllowedIPs` in downloaded configs, QR codes and `vpn://` links, for split tunnelling. Blank keeps `0.0.0.0/0, ::/0`. Server-side peers are not affected. Another 3x-ui panel importing such a link as an outbound only passes these ranges; traffic its routing sends there for other destinations is dropped. |
 | **External interface**    | The host NIC a peer's IPv6 address gets aliased onto when IPv6 is enabled (see below). Leave blank to auto-detect. |
 
 ### Obfuscation (AmneziaWG 3.1)
@@ -43,10 +44,10 @@ value defeats the point, since DPI can fingerprint it over time.
 | ------------ | ---------------------------------------------------------------------------- |
 | **Jc**       | Number of junk packets sent before the handshake.                            |
 | **Jmin/Jmax** | Size range (bytes) for those junk packets. `Jmin` must not exceed `Jmax`.     |
-| **S1/S2**    | Padding added to the handshake init/response packets. `S1 + 56` must not equal `S2` — amneziawg-go rejects a value that would make both packets the same size. |
-| **S3**       | Cookie-reply padding, `0`-`64`.                                               |
+| **S1/S2**    | Padding added to the handshake init/response packets, `0`-`1552` / `0`-`1608`: the packets are `148 + S1` and `92 + S2` bytes and must fit the 1700-byte receive buffer amneziawg-go uses on iOS. The panel also rejects `S1 + 56 = S2`, which would give both packets the same size on the wire (amneziawg-go itself accepts it). An AmneziaWG outbound takes the remote server's values as they are, up to `65535`. |
+| **S3**       | Cookie-reply padding, `0`-`1636`: the reply is `64 + S3` bytes and must fit the 1700-byte receive buffer amneziawg-go uses on iOS. An outbound, as with S1/S2, takes the remote server's value up to `65535`. |
 | **S4**       | Transport (data) packet padding, `0`-`32`.                                    |
-| **H1-H4**    | Magic header values that replace WireGuard's standard message-type bytes. Each is a single integer or a `low-high` range; `1`-`4` are reserved (real WireGuard message types) and must not be used. |
+| **H1-H4**    | Header values that replace WireGuard's message-type field. Each is a single integer or a `low-high` range, and the four must not overlap — amneziawg-go and the kernel module refuse the whole device otherwise. `1`-`4` are WireGuard's own types and the engine default for a blank field: valid, but without a HeaderProtectionKey the type field then reads like plain WireGuard. |
 | **I1-I5**    | Optional signature packets — random bytes prepended before the handshake, e.g. `<r 148>`. Generated sets fill `I1` only, matching Amnezia's own generator. |
 | **HeaderProtectionKey** | A base64 32-byte key for the 3.0 header-protection mechanism. Must match on every client config; blank disables it. |
 | **ContentPaddingAddition** | A single integer or `low-high` byte range of extra padding on content packets. Kept `<= 64` by the generator so a 1420-MTU tunnel doesn't fragment. |
@@ -62,11 +63,28 @@ value defeats the point, since DPI can fingerprint it over time.
 </Callout>
 
 <Callout type="warn">
-  The 3.1 parameters need a **3.1-capable client**. Clients must run a
-  3.1-capable Amnezia app; blanking the 3.1 fields renders a config older
-  clients still understand. There is no host-side version requirement —
-  the panel ships its own pinned `amneziawg-go`, not whatever happens to be
-  installed on the system.
+  The 3.1 parameters need a **3.1-capable client**. For older clients, pick
+  the AmneziaWG version next to **Regenerate**: **2.0** drops
+  HeaderProtectionKey, ContentPaddingAddition, the timing fields,
+  RandomTrailers and DisableCookies, and turns `H1`-`H4` into ranges;
+  **1.0** also drops `S3`, `S4` and `I1`-`I5` and keeps single `H1`-`H4`
+  values. Picking a version generates a fresh set. The editor shows the
+  oldest version whose config lines cover the values that will be saved (a
+  cleared `S3` or `S4` is saved as its default, so it counts), and
+  **Regenerate** stays on it. The version describes which parameters are
+  set, not whether a particular app or router firmware accepts them: issue
+  #6557 reports Keenetic OS 5.0 reading 1.0 configs and 5.1 reading 2.0, but
+  the presets have not been tested on a Keenetic router, and they do not
+  address the Keenetic traffic problem reported in that issue. There is no
+  host-side version requirement — the panel ships its own pinned
+  `amneziawg-go`, not whatever happens to be installed on the system.
+</Callout>
+
+<Callout type="warn">
+  On a saved inbound, picking another version or pressing **Regenerate** asks
+  for confirmation first. The new parameters take effect when you save the
+  inbound, and every existing client then has to import its configuration
+  again: configs exported before the change stop connecting.
 </Callout>
 
 ## Set it up in the panel
@@ -83,9 +101,10 @@ subnet.
 <Step>
 ### Leave obfuscation on defaults (or regenerate)
 
-The panel fills in a randomized, kernel-valid obfuscation set automatically.
-Use **Regenerate** if you want a fresh one; there's no need to hand-edit these
-unless you have a specific reason to.
+The panel fills in a randomized, kernel-valid AmneziaWG 3.1 obfuscation set
+automatically. If your clients run an older AmneziaWG, pick **1.0** or **2.0**
+instead. Use **Regenerate** if you want a fresh set; there's no need to
+hand-edit these unless you have a specific reason to.
 </Step>
 
 <Step>
@@ -116,13 +135,88 @@ the server.
 
 </Steps>
 
-Every AmneziaWG inbound's traffic already goes through Xray — each peer
-relays into its own loopback SOCKS5 inbound, tagged with the AmneziaWG
-inbound's own tag, so it shows up as a normal source on the
-[Routing](/docs/operations/outbounds-routing) page like any other protocol's
-inbound. There is no separate toggle for this: unlike a kernel tunnel,
-there's no other way for a peer's traffic to reach the internet once it's
-decapsulated.
+In the **embedded** backend, each peer relays into its own loopback SOCKS5
+inbound, tagged with the AmneziaWG inbound's tag. Its traffic therefore uses
+Xray routing and appears on the [Routing](/docs/operations/outbounds-routing)
+page, like other Xray inbounds.
+
+## Optional Linux kernel backend
+
+The embedded backend remains the default. On a supported Linux host, an
+administrator can opt an individual inbound into the kernel backend with
+**Kernel mode**. The panel then creates an `xui-awg<id>` interface on the
+AmneziaWG kernel module, configures it with `awg setconf`, and masquerades
+peer traffic out of the host NIC with an nftables table of its own
+(`xui_awg<id>`). Peer traffic bypasses Xray. Nothing runs through a shell:
+every step is a direct `ip`, `awg` or `nft` command, and the interface's
+config lives in a panel-private directory (`/etc/x-ui/amneziawg` on a standard
+install), never next to your own `awg-quick` configs.
+
+Kernel mode requires a Linux host running the panel as root, with the
+`amneziawg` module installed and `awg`, `ip` and `nft` available. The
+readiness panel reports missing host requirements and provides the install
+command. On a standard install, run
+`sudo /usr/local/x-ui/x-ui install-awg-kernel`. The bundled command builds a
+pinned, commit-verified release of the module and tools on Debian and Ubuntu;
+kernel headers and, when Secure Boot is enabled, module signing must be
+available. Review the script and host changes before running it.
+
+The panel enables IPv4 forwarding and, when `iptables` is installed, adds two
+`FORWARD` accept rules per interface (commented `3x-ui:xui-awg<id>`), so a host
+whose `FORWARD` policy is `DROP` — as Docker and ufw set it — still forwards
+the tunnel. A firewall that drops forwarded traffic in its own nftables table,
+such as firewalld, still needs a rule from you.
+
+Kernel mode is not supported in Docker. Embedded mode continues to work in
+containers. The kernel backend does not support Xray routing or sniffing,
+per-client IPv6, client port forwarding, or a pinned listen address; the panel
+rejects saves that request those features. On a multi-node setup the master
+checks that the target node supports kernel mode before pushing such an
+inbound, and the node checks its own host when it applies it.
+
+Stopping the panel records the interfaces' final traffic and then tears them
+down, exactly as the embedded backend stops: a stopped panel enforces no quota
+or expiry, so nothing keeps forwarding. A panel-only restart (`SIGHUP`) leaves
+them running. If the panel process dies instead, the next start adopts the
+surviving interfaces; traffic between the crash and the first counter read
+after it is not charged. Interfaces and configs the panel cannot prove are its
+own — a same-named link with a different key, or an unmarked, non-regular or
+symlinked config file — are never changed or removed.
+
+### Reboots and kernel module updates
+
+The installer registers amneziawg in `/etc/modules-load.d/amneziawg.conf` so the
+host loads it during boot. If you installed it with an older panel build and
+kernel mode stops working after reboot, rerun the `install-awg-kernel` command
+above using a build that includes boot registration.
+
+Run these checks on the host to identify the installed and loaded module.
+
+```sh
+modinfo amneziawg
+lsmod | grep '^amneziawg '
+awg --version
+```
+
+`modinfo` looks up the module built for the running kernel. `lsmod` lists the
+module only after the kernel has loaded it. The panel's systemd service cannot
+load kernel modules itself, so kernel mode requires the host to load amneziawg
+before the panel starts.
+
+Use the same `install-awg-kernel` command to update the module and tools to the
+versions pinned by your panel build. The installer prints the source tags.
+`modinfo` reports the version declared by the compiled module, which can differ
+from its source tag. An in-use module stays loaded during the install. Schedule
+a maintenance reboot to load the updated module and allow for tunnel
+interruption.
+
+## Keepalive ranges
+
+AmneziaWG clients accept `keepAlive` as a number or an ordered range from 0 to 65535, such as `15-25`. Omitted values keep the existing setting; explicit `0` disables keepalive. Native `.conf` files preserve ranges, while Clash/Mihomo scalar-only output uses the lower bound (`0-25` therefore disables keepalive). Plain WireGuard clients support only a scalar value. Upgrade sub-nodes before sending them range values because older nodes parse keepalive as an integer.
+
+Parser support is present in the native tools and the panel embedded engine: [the native `awg-tools` v3.1.20260812 config parser](https://github.com/amnezia-vpn/amneziawg-tools/blob/v3.1.20260812/src/config.c#L596-L599) sends `PersistentKeepalive` to its [ordered-range parser](https://github.com/amnezia-vpn/amneziawg-tools/blob/v3.1.20260812/src/type.c#L40-L59), and this panel pins [amneziawg-go v3.1.20260828](https://github.com/amnezia-vpn/amneziawg-go/tree/v3.1.20260828) in `go.mod`; its [UAPI parser](https://github.com/amnezia-vpn/amneziawg-go/blob/v3.1.20260828/device/uapi.go#L663-L674) reads the interval as a `UintRange`. This confirms parser support for these code paths, not interoperability with every third-party client. The panel enforces the documented 0-65535 limit on new values; the native parser's syntax support is not a substitute for that validation.
+
+![AmneziaWG client editor with an ordered keepalive range](/images/amneziawg-keepalive-range.png)
 
 ## What the configuration looks like
 
@@ -164,14 +258,18 @@ Endpoint = your-server:443
 PersistentKeepalive = 25
 ```
 
+## Multi-node (sub-nodes)
+
+An AmneziaWG inbound can be created on, or cloned to, a sub-node. The node's
+own panel runs the interface, so the node must run panel **v3.7.0** or newer;
+the master refuses an older node, or one that has not reported its version yet.
+A client's `forwardedPorts` are checked against the ports in use on that node.
+
 ## Not yet covered
 
 <Callout type="info">
 
-- **Multi-node (sub-nodes)** and **Telegram bot** — AmneziaWG inbounds haven't
-  been exercised through those paths yet. They likely work (the reconciler
-  runs the same way regardless of how the panel itself is deployed), but
-  that's not the same as a confirmed, tested claim — treat it as unverified
-  rather than assume it either way until someone reports back.
+- **Telegram bot** — AmneziaWG inbounds haven't been exercised through the
+  bot yet. Treat it as unverified until someone reports back.
 
 </Callout>

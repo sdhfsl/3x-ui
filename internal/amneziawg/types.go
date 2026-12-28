@@ -1,13 +1,5 @@
-// Package amneziawg holds the AmneziaWG protocol's shared, DB-backed shapes
-// (Instance, Peer, Obfuscation31, ServerSettings/InboundSettings) and the
-// pure functions that derive an Instance from a stored inbound row. It has
-// no OS dependency of its own: internal/amneziawgnet embeds amneziawg-go
-// over a gVisor netstack and owns the actual running interfaces, one
-// Manager-managed Device per desired Instance -- see that package's Manager
-// for the reconcile-on-tick lifecycle (modeled on internal/mtproto's own
-// Manager), and instance.go's own doc comment for how this package's role
-// narrowed to protocol-shape-only after the kernel-module (DKMS) + awg-quick
-// architecture this fork originally shipped was retired.
+// Package amneziawg holds AmneziaWG's DB-backed shapes and derives an Instance from an inbound row, with no OS
+// dependency; internal/amneziawgnet (embedded, default) and internal/amneziawgkern (opt-in kernel module) run it.
 package amneziawg
 
 import "github.com/mhsanaei/3x-ui/v3/internal/database/model"
@@ -124,6 +116,10 @@ type Instance struct {
 	// for backward compatibility, but not acted on by anything. Slated for
 	// removal alongside the frontend toggle in a follow-up.
 	RouteThroughXray bool
+
+	// KernelMode selects internal/amneziawgkern over internal/amneziawgnet as
+	// this inbound's datapath. See ServerSettings.KernelMode.
+	KernelMode bool
 }
 
 // ServerSettings is the "server" block of an AmneziaWG inbound's Settings
@@ -142,6 +138,9 @@ type ServerSettings struct {
 	// meaningful, so no omitempty: a dropped key resurrects frontend defaults.
 	PrimaryDNS   string `json:"primaryDns"`
 	SecondaryDNS string `json:"secondaryDns"`
+	// ClientAllowedIPs is the export-only [Peer] AllowedIPs of client configs
+	// (#7072); blank keeps the full tunnel. Never touches server-side peers.
+	ClientAllowedIPs string `json:"clientAllowedIPs,omitempty"`
 
 	// ExternalInterface, IPv6Enabled, and IPv6ExternalInterface are live
 	// again as of Phase 3.5 -- see the matching fields on Instance for what
@@ -159,6 +158,10 @@ type ServerSettings struct {
 	IPv6ExternalInterface string `json:"ipv6ExternalInterface,omitempty"`
 
 	RouteThroughXray bool `json:"routeThroughXray,omitempty"`
+
+	// KernelMode runs this inbound on the AmneziaWG kernel module (internal/amneziawgkern)
+	// instead of the embedded amneziawg-go + gVisor stack.
+	KernelMode bool `json:"kernelMode,omitempty"`
 
 	// Obfuscation31's fields, repeated flat (not embedded) rather than
 	// nested under their own key: encoding/json would happily inline an

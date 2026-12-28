@@ -107,10 +107,15 @@ describe('CommandPalette component', () => {
       commandPaletteStore.open();
     });
 
+    const titles = () =>
+      Array.from(document.querySelectorAll('.command-palette-item')).map((el) => el.textContent);
+    expect(titles()).toContain('Inbounds');
+
     const input = screen.getByPlaceholderText(/Type a command or search/i);
     fireEvent.change(input, { target: { value: 'settings' } });
 
-    expect(screen.getAllByText(/Panel Settings/i).length).toBeGreaterThan(0);
+    expect(titles()).toContain('Panel Settings');
+    expect(titles().every((title) => title?.startsWith('Panel Settings'))).toBe(true);
   });
 
   it('resets query on close and does not persist query on reopen', async () => {
@@ -203,7 +208,7 @@ describe('CommandPalette component', () => {
     });
 
     // Wait past the 300ms debounce interval while bob fetch is still pending
-    await new Promise((resolve) => setTimeout(resolve, 350));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 350)));
 
     // Stale Alice row must STILL not be rendered
     expect(screen.queryByText('alice@example.com')).toBeNull();
@@ -258,7 +263,7 @@ describe('CommandPalette component', () => {
 
     // Add trailing whitespace
     fireEvent.change(input, { target: { value: 'abc ' } });
-    await new Promise((resolve) => setTimeout(resolve, 350));
+    await act(() => new Promise((resolve) => setTimeout(resolve, 350)));
 
     // No extra search call because trimmed query has not changed
     const callsAfterAbcSpace = getSpy.mock.calls.filter((c) =>

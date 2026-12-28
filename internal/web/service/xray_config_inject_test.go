@@ -2,7 +2,9 @@ package service
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -10,6 +12,7 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/amneziawgnet"
 	"github.com/mhsanaei/3x-ui/v3/internal/database/model"
 	xuilogger "github.com/mhsanaei/3x-ui/v3/internal/logger"
+	"github.com/mhsanaei/3x-ui/v3/internal/testpg"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/json_util"
 	"github.com/mhsanaei/3x-ui/v3/internal/xray"
 
@@ -25,7 +28,16 @@ func TestMain(m *testing.M) {
 	// injectPanelEgress logs when it skips injection; the package logger must
 	// exist before any test exercises a skipped path.
 	xuilogger.InitLogger(logging.ERROR)
-	os.Exit(m.Run())
+	// Against PostgreSQL every package shares one database; give this one its
+	// own schema so a parallel package and a previous run cannot reach it.
+	cleanup, err := testpg.IsolatePackage("internal_web_service")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	cleanup()
+	os.Exit(code)
 }
 
 func TestEnsureAPIServices(t *testing.T) {
@@ -55,6 +67,12 @@ func TestEnsureAPIServices(t *testing.T) {
 	full := json_util.RawMessage(`{"services":["HandlerService","StatsService","RoutingService"],"tag":"api"}`)
 	if got := ensureAPIServices(full); string(got) != string(full) {
 		t.Fatalf("complete api block must pass through untouched, got %s", got)
+	}
+
+	// the core reads the names in any case and exits when one service is registered twice
+	lower := json_util.RawMessage(`{"services":["handlerservice","STATSSERVICE","routingService"],"tag":"api"}`)
+	if got := ensureAPIServices(lower); string(got) != string(lower) {
+		t.Fatalf("api services spelled in another case were added again: %s", got)
 	}
 
 	// absent api block stays absent
@@ -601,6 +619,29 @@ func TestInjectAmneziawgnetSocks_CreatesRelayTaggedWithInboundsOwnTag(t *testing
 	}
 }
 
+// Without routeOnly the sniffed SNI replaces the dial target, so Telegram's
+// FakeTLS to 194.221.250.50 (SNI www.google.com) lands on real Google.
+func TestInjectAmneziawgnetSocks_SniffingRouteOnly(t *testing.T) {
+	cfg := egressTestConfig()
+	injectAmneziawgnetSocks(cfg, []*model.Inbound{amneziawgInbound(7, "awg-7", []model.Client{
+		{Email: "a@x", Enable: true, PublicKey: "pub-a", AllowedIPs: []string{"10.8.1.2/32"}},
+	})})
+	var sniffing struct {
+		Enabled      bool     `json:"enabled"`
+		DestOverride []string `json:"destOverride"`
+		RouteOnly    bool     `json:"routeOnly"`
+	}
+	if err := json.Unmarshal(cfg.InboundConfigs[1].Sniffing, &sniffing); err != nil {
+		t.Fatalf("relay inbound must carry a sniffing block, got %q: %v", cfg.InboundConfigs[1].Sniffing, err)
+	}
+	if !sniffing.Enabled || !sniffing.RouteOnly {
+		t.Fatalf("sniffing must be enabled with routeOnly, got %+v", sniffing)
+	}
+	if want := []string{"http", "tls", "quic", "fakedns"}; !slices.Equal(sniffing.DestOverride, want) {
+		t.Fatalf("destOverride = %v, want %v", sniffing.DestOverride, want)
+	}
+}
+
 func TestInjectAmneziawgnetSocks_MultipleInboundsEachGetOwnRelay(t *testing.T) {
 	cfg := egressTestConfig()
 	inbound1 := amneziawgInbound(1, "awg-1", []model.Client{
@@ -746,6 +787,7 @@ type v6EgressRouting struct {
 	Rules []struct {
 		InboundTag  []string `json:"inboundTag"`
 		User        []string `json:"user"`
+		IP          []string `json:"ip"`
 		OutboundTag string   `json:"outboundTag"`
 		Type        string   `json:"type"`
 	} `json:"rules"`
@@ -803,6 +845,10 @@ func TestInjectAmneziawgV6Egress_CreatesOutboundAndRuleForV6Peer(t *testing.T) {
 	if rule.Type != "field" || len(rule.User) != 1 || rule.User[0] != "a@x" ||
 		len(rule.InboundTag) != 1 || rule.InboundTag[0] != "awg-7" {
 		t.Fatalf("rule must match this peer's email and inbound tag, got %+v", rule)
+	}
+	// A v6 sendThrough cannot dial an IPv4 target, so only v6 destinations may take this outbound.
+	if !slices.Equal(rule.IP, []string{"::/0"}) {
+		t.Fatalf("rule must be limited to IPv6 destinations, got ip %v", rule.IP)
 	}
 }
 
@@ -1011,5 +1057,70 @@ func TestInjectAmneziawgV6Egress_RulesPrependedBeforeExistingRules(t *testing.T)
 	}
 	if routing.Rules[1].OutboundTag != "api" {
 		t.Fatalf("the pre-existing rule must survive, got %+v", routing.Rules[1])
+	}
+}
+
+// The per-peer rule precedes the template's geoip:private routing rule, so the
+// outbound itself must block private-range egress, as "direct" does.
+func TestInjectAmneziawgV6Egress_OutboundBlocksPrivateEgress(t *testing.T) {
+	cfg := egressTestConfig()
+	inbound := amneziawgV6Inbound(1, "awg-1", "eth0", []model.Client{
+		{Email: "a@x", Enable: true, PublicKey: "pub-a", AllowedIPs: []string{"fd86:ea04:1115::2/128"}},
+	})
+	injectAmneziawgSocksThenV6(cfg, []*model.Inbound{inbound})
+
+	var outbounds []struct {
+		Tag      string `json:"tag"`
+		Settings struct {
+			FinalRules []any `json:"finalRules"`
+		} `json:"settings"`
+	}
+	if err := json.Unmarshal(cfg.OutboundConfigs, &outbounds); err != nil {
+		t.Fatal(err)
+	}
+	want := `[{"action":"block","ip":["geoip:private"]},{"action":"allow"}]`
+	for _, o := range outbounds {
+		if o.Tag != amneziawgV6EgressTag(1, "a@x") {
+			continue
+		}
+		got, _ := json.Marshal(o.Settings.FinalRules)
+		if string(got) != want {
+			t.Fatalf("per-peer outbound finalRules = %s, want %s", got, want)
+		}
+		return
+	}
+	t.Fatalf("no outbound tagged %q in %s", amneziawgV6EgressTag(1, "a@x"), cfg.OutboundConfigs)
+}
+
+func TestMergeSubscriptionOutboundsDeduplicatesDuplicateTags(t *testing.T) {
+	cfg := &xray.Config{
+		OutboundConfigs: json_util.RawMessage(`[{"tag":"direct","protocol":"freedom"}]`),
+	}
+	prepend := []any{
+		map[string]any{"tag": "gh-canada-1", "protocol": "vmess"},
+	}
+	appendList := []any{
+		map[string]any{"tag": "gh-canada-1", "protocol": "vmess"},
+		map[string]any{"tag": "direct", "protocol": "vmess"},
+	}
+	mergeSubscriptionOutbounds(cfg, prepend, appendList)
+
+	var outbounds []map[string]any
+	if err := json.Unmarshal(cfg.OutboundConfigs, &outbounds); err != nil {
+		t.Fatal(err)
+	}
+	tags := make([]string, 0, len(outbounds))
+	seen := make(map[string]bool)
+	for _, o := range outbounds {
+		tag, _ := o["tag"].(string)
+		if seen[tag] {
+			t.Fatalf("found duplicate outbound tag %q in merged config: %v", tag, outbounds)
+		}
+		seen[tag] = true
+		tags = append(tags, tag)
+	}
+	// template tag "direct" must be preserved as "direct"
+	if tags[1] != "direct" {
+		t.Fatalf("template tag altered: %v", tags)
 	}
 }
